@@ -1,0 +1,87 @@
+{
+  "projectType": "saas",
+  "projectName": "NimbusDrive",
+  "projectDescription": "AI-powered cloud storage platform with intelligent document search and retrieval using vector embeddings",
+  "theme": "palm",
+  "primaryColor": "#4F46E5",
+  "lightColor": "#818CF8",
+  "darkColor": "#3730A3",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Core Features",
+            "pages": [
+              "features/document-upload",
+              "features/ai-search",
+              "features/authentication"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/overview",
+              "deployment/infrastructure",
+              "deployment/configuration"
+            ]
+          },
+          {
+            "group": "Services",
+            "pages": [
+              "services/document-service",
+              "services/rag-service",
+              "services/api-gateway"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Document Upload API",
+            "pages": [
+              "api/upload/single-file",
+              "api/upload/multipart-start",
+              "api/upload/multipart-chunk",
+              "api/upload/multipart-complete"
+            ]
+          },
+          {
+            "group": "Document Query API",
+            "pages": [
+              "api/query/analyze-document"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Multipart file upload with S3 storage",
+    "AI-powered document search using RAG (Retrieval-Augmented Generation)",
+    "Vector embeddings with MongoDB Atlas",
+    "Supabase authentication integration",
+    "Google Gemini AI for document analysis",
+    "Infrastructure as Code with Terraform",
+    "Microservices architecture with API Gateway"
+  ],
+  "publicApiSurface": [
+    "POST /drive/v1/upload/files - Upload single file",
+    "POST /drive/v1/upload/files/start - Start multipart upload",
+    "PUT /drive/v1/upload/files/multipart - Upload chunk",
+    "PUT /drive/v1/upload/files/completed - Complete multipart upload",
+    "POST /documents/{doc_id} - Query document with AI",
+    "GET /healthy - Health check endpoint"
+  ]
+}
