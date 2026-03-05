@@ -289,11 +289,12 @@ This guide assumes you're deploying to AWS. For local development with LocalStac
   
   <Step title="Query Your Document">
     ```bash
-    curl -X POST https://your-api-gateway-url/rag/v1/documents/my-document.pdf \
+    curl -X POST https://your-api-gateway-url/documents/doc_123 \
       -H "Authorization: Bearer $AUTH_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{
-        "question": "What are the main topics covered in this document?"
+        "question": "What are the main topics covered in this document?",
+        "session": "session_456"
       }'
     ```
   </Step>
