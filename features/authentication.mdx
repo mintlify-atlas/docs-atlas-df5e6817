@@ -1,0 +1,493 @@
+---
+title: 'Authentication'
+description: 'Secure API access using Supabase authentication, JWT validation, and AWS Lambda authorizers'
+icon: 'shield-check'
+---
+
+## Overview
+
+NimbusDrive uses **Supabase Authentication** integrated with **AWS API Gateway Lambda Authorizers** to secure all API endpoints. Authentication is token-based using JSON Web Tokens (JWT) with support for both HS256 and RS256 signing algorithms.
+
+## Authentication Flow
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API Gateway
+    participant Lambda Authorizer
+    participant Supabase
+    participant API
+
+    Client->>API Gateway: Request + Bearer Token
+    API Gateway->>Lambda Authorizer: Validate Token
+    Lambda Authorizer->>Lambda Authorizer: Decode JWT
+    alt HS256 Token
+        Lambda Authorizer->>Lambda Authorizer: Verify with Secret
+    else RS256 Token
+        Lambda Authorizer->>Supabase: Fetch JWKS
+        Supabase-->>Lambda Authorizer: Public Keys
+        Lambda Authorizer->>Lambda Authorizer: Verify with Public Key
+    end
+    Lambda Authorizer-->>API Gateway: Allow/Deny Policy
+    API Gateway->>API: Forward Request + User Context
+    API-->>Client: Response
+```
+
+## Getting Started
+
+### 1. Obtain Authentication Token
+
+Authenticate with Supabase to receive a JWT token:
+
+```bash
+curl -X POST https://your-project.supabase.co/auth/v1/token \
+  -H "Content-Type: application/json" \
+  -H "apikey: YOUR_SUPABASE_ANON_KEY" \
+  -d '{
+    "email": "user@example.com",
+    "password": "your-password"
+  }'
+```
+
+### 2. Use Token in API Requests
+
+Include the token in the `Authorization` header:
+
+```bash
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files \
+  -H "Authorization: Bearer YOUR_JWT_TOKEN" \
+  -F "filename=document.pdf" \
+  -F "content=@document.pdf"
+```
+
+## Lambda Authorizer Implementation
+
+### Token Validation
+
+The Lambda authorizer validates incoming tokens and generates IAM policies:
+
+```python supabase_authorizer.py
+import jwt
+import requests
+from typing import Any, Optional
+
+def handler(event: dict[str, Any], context):
+    token = event.get("authorizationToken")
+    if not token:
+        return generate_policy(event=event, reason="Token is missing")
+
+    # Remove 'Bearer ' prefix if present
+    if token.startswith("Bearer "):
+        token = token.replace("Bearer ", "")
+
+    payload = None
+
+    try:
+        # Try HS256 verification first
+        payload = verify_token(token, algorithms=["HS256"]) 
+
+    except (jwt.InvalidAudienceError, jwt.InvalidSignatureError) as e:
+        try:
+            # Fall back to RS256 verification
+            payload = _verify_rs256_token(token)
+        except Exception as e:
+            return generate_policy(event=event, reason=f"Invalid token: {e}")
+
+    # Extract user ID from token
+    user_id = payload.get("sub")
+    if not user_id:
+        return generate_policy(event=event, reason="Token does not contain user_id (sub)")
+    
+    return generate_policy(event, user_id=user_id)
+```
+
+### HS256 Verification
+
+For tokens signed with HMAC SHA256:
+
+```python supabase_authorizer.py
+def verify_token(
+    token: str,
+    algorithms: list[str],
+    audience: str = "authenticated",
+    options: dict[str, Any] = None,
+    public_key: Any = None
+) -> dict[str, Any]:
+    
+    key = public_key if public_key is not None else SUPABASE_JWT_SECRET
+
+    if key is None:
+        raise ValueError("Missing key for JWT verification")
+
+    return jwt.decode(
+        token,
+        key,
+        algorithms=algorithms,
+        audience=audience,
+        options=options,
+    )
+```
+
+### RS256 Verification
+
+For tokens signed with RSA:
+
+```python supabase_authorizer.py
+def _verify_rs256_token(token: str) -> dict[str, any]:
+    """Validates an RS256 token using Supabase's public JWKS keys"""
+    jwks_url = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
+    headers = {"apikey": SUPABASE_ANON_KEY}
+
+    # Fetch public keys from Supabase
+    res = requests.get(jwks_url, headers=headers)
+    res.raise_for_status()
+    jwks = res.json()
+
+    # Get key ID from token header
+    unverified_header = jwt.get_unverified_header(token)
+    kid = unverified_header.get("kid")
+
+    # Find matching public key
+    key = next((k for k in jwks["keys"] if k["kid"] == kid), None)
+    if not key:
+        raise Exception(f"No public key found with kid '{kid}'")
+
+    # Convert JWK to public key
+    public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key))
+
+    return verify_token(
+        token, 
+        public_key=public_key, 
+        algorithms=["RS256"], 
+        options={"verify_exp": True}
+    )
+```
+
+### IAM Policy Generation
+
+The authorizer generates AWS IAM policies to allow or deny access:
+
+```python supabase_authorizer.py
+def generate_policy(
+    event: dict[str, Any], 
+    reason: str | None = None, 
+    user_id: str | None = None
+) -> dict[str, Any]:
+    
+    if user_id:
+        context = {"user": user_id}
+        principalId = user_id
+        effect = "Allow"
+        resource = event["methodArn"]
+    else:
+        context = {"error": reason}
+        principalId = "unauthorized"
+        effect = "Deny"
+        resource = event.get("methodArn", "*")
+
+    return {
+        "principalId": principalId,
+        "policyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Action": "execute-api:Invoke",
+                    "Effect": effect,
+                    "Resource": resource
+                }
+            ],
+        },
+        "context": context,
+    }
+```
+
+## Configuration
+
+### Environment Variables
+
+<ParamField env="SUPABASE_URL" type="string" required>
+  Your Supabase project URL (e.g., `https://xxxxx.supabase.co`)
+</ParamField>
+
+<ParamField env="SUPABASE_ANON_KEY" type="string" required>
+  Supabase anonymous/public API key
+</ParamField>
+
+<ParamField env="SUPABASE_JWT_SECRET" type="string" required>
+  Secret key for HS256 JWT verification
+</ParamField>
+
+### Example Configuration
+
+```python settings.py
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    SUPABASE_URL: str
+    SUPABASE_ANON_KEY: str
+    SUPABASE_JWT_SECRET: str
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+```
+
+## Token Structure
+
+### JWT Claims
+
+Supabase JWT tokens contain the following claims:
+
+<Tabs>
+  <Tab title="Standard Claims">
+    
+<ParamField query="sub" type="string">
+  Subject - User ID (UUID)
+</ParamField>
+
+<ParamField query="aud" type="string">
+  Audience - Always "authenticated" for logged-in users
+</ParamField>
+
+<ParamField query="exp" type="number">
+  Expiration time (Unix timestamp)
+</ParamField>
+
+<ParamField query="iat" type="number">
+  Issued at time (Unix timestamp)
+</ParamField>
+
+  </Tab>
+  <Tab title="Custom Claims">
+    
+<ParamField query="email" type="string">
+  User's email address
+</ParamField>
+
+<ParamField query="role" type="string">
+  User role (e.g., "authenticated", "service_role")
+</ParamField>
+
+<ParamField query="app_metadata" type="object">
+  Application-specific metadata
+</ParamField>
+
+<ParamField query="user_metadata" type="object">
+  User profile metadata
+</ParamField>
+
+  </Tab>
+</Tabs>
+
+### Example Token Payload
+
+```json
+{
+  "sub": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "aud": "authenticated",
+  "role": "authenticated",
+  "email": "user@example.com",
+  "iat": 1709654400,
+  "exp": 1709740800,
+  "app_metadata": {},
+  "user_metadata": {
+    "full_name": "John Doe"
+  }
+}
+```
+
+## Authorization Context
+
+### User Context in API
+
+After successful authorization, the user ID is available in the request context:
+
+```python
+# The authorizer passes user_id in the context
+user_id = event['requestContext']['authorizer']['user']
+```
+
+This allows APIs to:
+- Filter data by user
+- Enforce user-specific permissions
+- Track user activity
+- Apply rate limits per user
+
+## Error Responses
+
+### Common Authentication Errors
+
+<CodeGroup>
+```json Missing Token
+{
+  "message": "Unauthorized",
+  "principalId": "unauthorized",
+  "context": {
+    "error": "Token is missing"
+  }
+}
+```
+
+```json Invalid Token
+{
+  "message": "Unauthorized",
+  "principalId": "unauthorized",
+  "context": {
+    "error": "Invalid token: Signature has expired"
+  }
+}
+```
+
+```json Missing User ID
+{
+  "message": "Unauthorized",
+  "principalId": "unauthorized",
+  "context": {
+    "error": "Token does not contain user_id (sub)"
+  }
+}
+```
+</CodeGroup>
+
+## Security Features
+
+### Multi-Algorithm Support
+
+<Tabs>
+  <Tab title="HS256">
+**HMAC SHA256** - Symmetric key signing
+
+Fast and simple shared secret approach. Shared secret between Supabase and authorizer. Used for most user tokens. Verification using `SUPABASE_JWT_SECRET`.
+  </Tab>
+  <Tab title="RS256">
+**RSA SHA256** - Asymmetric key signing
+
+Public/private key pair approach. Supabase signs with private key. Authorizer verifies with public key from JWKS. More secure for distributed systems. Supports key rotation.
+  </Tab>
+</Tabs>
+
+### JWKS Integration
+
+The authorizer fetches public keys from Supabase's JWKS endpoint:
+
+```
+https://your-project.supabase.co/auth/v1/.well-known/jwks.json
+```
+
+This enables:
+- Automatic key rotation
+- Support for multiple signing keys
+- Enhanced security with RS256
+
+### Token Expiration
+
+<Note>
+  Tokens expire after a configured time period (default: 1 hour). Implement token refresh in your client application to maintain authentication.
+</Note>
+
+## Best Practices
+
+### Security Recommendations
+
+1. **Store Tokens Securely**: Never expose tokens in URLs or logs
+2. **Use HTTPS**: Always use secure connections for API requests
+3. **Implement Token Refresh**: Refresh tokens before expiration
+4. **Validate on Every Request**: Don't cache authorization decisions
+5. **Handle Errors Gracefully**: Redirect to login on 401 errors
+
+### Example Client Implementation
+
+<CodeGroup>
+```javascript JavaScript
+class NimbusDriveClient {
+  constructor(supabaseUrl, supabaseKey) {
+    this.supabase = createClient(supabaseUrl, supabaseKey);
+    this.apiUrl = 'https://api.nimbusdrive.com';
+  }
+
+  async uploadFile(filename, content) {
+    const { data: { session } } = await this.supabase.auth.getSession();
+    
+    if (!session) {
+      throw new Error('Not authenticated');
+    }
+
+    const response = await fetch(`${this.apiUrl}/drive/v1/upload/files`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${session.access_token}`
+      },
+      body: formData
+    });
+
+    return response.json();
+  }
+}
+```
+
+```python Python
+import requests
+from supabase import create_client
+
+class NimbusDriveClient:
+    def __init__(self, supabase_url, supabase_key):
+        self.supabase = create_client(supabase_url, supabase_key)
+        self.api_url = "https://api.nimbusdrive.com"
+    
+    def upload_file(self, filename, content):
+        session = self.supabase.auth.get_session()
+        
+        if not session:
+            raise Exception("Not authenticated")
+        
+        headers = {
+            "Authorization": f"Bearer {session.access_token}"
+        }
+        
+        files = {"filename": filename, "content": content}
+        response = requests.post(
+            f"{self.api_url}/drive/v1/upload/files",
+            headers=headers,
+            files=files
+        )
+        
+        return response.json()
+```
+</CodeGroup>
+
+## Testing Authentication
+
+### Health Check (No Auth Required)
+
+```bash
+curl https://api.nimbusdrive.com/healthy
+```
+
+### Test Authenticated Endpoint
+
+```bash
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." \
+  -F "filename=test.txt" \
+  -F "content=@test.txt"
+```
+
+<Warning>
+  If you receive a 401 Unauthorized response, check that:
+  - Token is valid and not expired
+  - Bearer prefix is included in Authorization header
+  - Supabase configuration is correct
+  - User exists in Supabase
+</Warning>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Document Upload" icon="cloud-arrow-up" href="/features/document-upload">
+    Upload files with authenticated requests
+  </Card>
+  <Card title="AI Search" icon="brain-circuit" href="/features/ai-search">
+    Search documents securely with authentication
+  </Card>
+</CardGroup>

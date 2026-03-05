@@ -1,80 +1,401 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: Quickstart
+description: Get NimbusDrive running in under 10 minutes
 ---
 
-## Get started in three steps
+## Prerequisites
 
-Get your documentation site running locally and make your first customization.
+Before you begin, ensure you have the following installed:
 
-### Step 1: Set up your local environment
-
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
-
-### Step 2: Deploy your changes
-
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
-
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
-
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
-
-### Step 3: Go live
-
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
-
-## Next steps
-
-Now that you have your docs running, explore these key features:
-
-<CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
-</CardGroup>
+- **Terraform** 1.14.0 or higher
+- **Go** 1.21+ (for document-service)
+- **Python** 3.13+ (for RAG services)
+- **AWS CLI** configured with credentials
+- **MongoDB Atlas** account with cluster created
+- **Supabase** project for authentication
+- **Google Cloud** account with Gemini API access
 
 <Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
+This guide assumes you're deploying to AWS. For local development with LocalStack, see the development guide.
 </Note>
+
+## Step 1: Clone and Setup
+
+<Steps>
+  <Step title="Clone the Repository">
+    ```bash
+    git clone https://github.com/yourusername/nimbusdrive.git
+    cd nimbusdrive
+    ```
+  </Step>
+  
+  <Step title="Configure Environment Variables">
+    Create environment files for each service:
+
+    **Document Service** (`document-service/.env`):
+    ```bash
+    # AWS Configuration
+    AWS_S3_BUCKET_NAME=nimbus-drive
+    AWS_REGION=us-east-1
+    
+    # Supabase Configuration
+    SUPABASE_URL=https://your-project.supabase.co
+    SUPABASE_KEY=your-anon-key
+    
+    # Application
+    APP_PORT=:3000
+    CONFIG_SOURCE=AWS  # or "LOCAL" for .env file
+    SECRET_NAME=nimbus/supabase  # AWS Secrets Manager name
+    ```
+
+    **RAG Query Service** (`rag-service/rag.query/.env`):
+    ```bash
+    # MongoDB Atlas Vector Store
+    MONGO_URI=mongodb+srv://user:password@cluster.mongodb.net/
+    MONGO_DB=nimbus_vectors
+    MONGO_COLLECTION=document_embeddings
+    MONGO_VECTOR_INDEX=vector_index
+    
+    # Google Gemini API
+    GOOGLE_API_KEY=your-gemini-api-key
+    ```
+
+    **RAG Vectorize Service** (`rag-service/rag.vectorize/.env`):
+    ```bash
+    MONGODB_URI=mongodb+srv://user:password@cluster.mongodb.net/
+    MONGODB_DB=nimbus_vectors
+    MONGODB_COLLECTION=document_embeddings
+    MONGODB_VECTOR_INDEX=vector_index
+    GOOGLE_API_KEY=your-gemini-api-key
+    ```
+  </Step>
+</Steps>
+
+## Step 2: Setup Authentication with Supabase
+
+<Steps>
+  <Step title="Create Supabase Project">
+    1. Go to [Supabase Dashboard](https://app.supabase.com)
+    2. Create a new project
+    3. Note your project URL and anon key
+  </Step>
+  
+  <Step title="Store Credentials in AWS Secrets Manager">
+    ```bash
+    aws secretsmanager create-secret \
+      --name nimbus/supabase \
+      --region us-east-1 \
+      --secret-string '{
+        "SUPABASE_URL": "https://your-project.supabase.co",
+        "SUPABASE_ANON_KEY": "your-anon-key",
+        "SUPABASE_JWT_SECRET": "your-jwt-secret"
+      }'
+    ```
+
+    <Info>
+    The Lambda authorizer will automatically fetch these credentials from AWS Secrets Manager.
+    </Info>
+  </Step>
+  
+  <Step title="Understanding the Authorizer">
+    NimbusDrive uses a custom Lambda authorizer that validates Supabase JWT tokens:
+
+    ```python apigateway/authorizer/supabase_authorizer.py
+    def handler(event: dict[str, Any], context):
+        token = event.get("authorizationToken")
+        if not token:
+            return generate_policy(event=event, reason="Token is missing")
+
+        if token.startswith("Bearer "):
+            token = token.replace("Bearer ", "")
+
+        try:
+            # Verify JWT token with Supabase secret
+            payload = verify_token(token, algorithms=["HS256"]) 
+        except (jwt.InvalidAudienceError, jwt.InvalidSignatureError):
+            # Fallback to RS256 verification with JWKS
+            payload = _verify_rs256_token(token)
+
+        user_id = payload.get("sub")
+        return generate_policy(event, user_id=user_id)
+    ```
+  </Step>
+</Steps>
+
+## Step 3: Deploy Infrastructure with Terraform
+
+<Steps>
+  <Step title="Navigate to IaC Directory">
+    ```bash
+    cd iac
+    ```
+  </Step>
+  
+  <Step title="Initialize Terraform">
+    ```bash
+    terraform init
+    ```
+  </Step>
+  
+  <Step title="Review Infrastructure Plan">
+    ```bash
+    terraform plan
+    ```
+    
+    This will create:
+    - API Gateway with Lambda authorizer
+    - S3 buckets (`nimbus-drive`, `nimbus-thumbnails-drive`)
+    - Lambda function for authentication
+    - IAM roles and policies
+  </Step>
+  
+  <Step title="Apply Infrastructure">
+    ```bash
+    terraform apply
+    ```
+    
+    <Warning>
+    Ensure your AWS credentials are properly configured and you have permissions to create API Gateway, Lambda, S3, and IAM resources.
+    </Warning>
+  </Step>
+  
+  <Step title="Note the API Gateway URL">
+    After deployment, note the API Gateway endpoint URL:
+    ```bash
+    terraform output apigateway_url
+    ```
+  </Step>
+</Steps>
+
+## Step 4: Deploy Services
+
+<Tabs>
+  <Tab title="Document Service">
+    <Steps>
+      <Step title="Build the Go Service">
+        ```bash
+        cd document-service
+        go mod download
+        go build -o bin/document-service cmd/api/main.go
+        ```
+      </Step>
+      
+      <Step title="Run the Service">
+        ```bash
+        export AWS_S3_BUCKET_NAME=nimbus-drive
+        export AWS_REGION=us-east-1
+        export APP_PORT=:3000
+        export CONFIG_SOURCE=AWS
+        export SECRET_NAME=nimbus/supabase
+        
+        ./bin/document-service
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+  
+  <Tab title="RAG Query Service">
+    <Steps>
+      <Step title="Install Dependencies">
+        ```bash
+        cd rag-service/rag.query
+        pip install -r requirements.txt
+        ```
+      </Step>
+      
+      <Step title="Run the Service">
+        ```bash
+        uvicorn src.main:app --host 0.0.0.0 --port 8000
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+  
+  <Tab title="RAG Vectorize Lambda">
+    <Steps>
+      <Step title="Package the Lambda">
+        ```bash
+        cd rag-service/rag.vectorize
+        pip install -r requirements.txt -t package/
+        cp handler.py package/
+        cd package && zip -r ../vectorize.zip .
+        ```
+      </Step>
+      
+      <Step title="Deploy to AWS Lambda">
+        ```bash
+        aws lambda create-function \
+          --function-name nimbus-vectorize \
+          --runtime python3.13 \
+          --role arn:aws:iam::ACCOUNT:role/lambda-role \
+          --handler handler.handler \
+          --zip-file fileb://../vectorize.zip
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## Step 5: Upload Your First Document
+
+<Steps>
+  <Step title="Get Authentication Token">
+    Sign up or log in to your Supabase project to get a JWT token:
+    ```bash
+    # Using Supabase client or your auth UI
+    export AUTH_TOKEN="your-jwt-token"
+    ```
+  </Step>
+  
+  <Step title="Upload a Document">
+    For small files (< 10MB), use the single upload endpoint:
+    
+    ```bash
+    curl -X POST https://your-api-gateway-url/drive/v1/upload/files \
+      -H "Authorization: Bearer $AUTH_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "filename": "my-document.pdf",
+        "content": "'$(base64 -w 0 my-document.pdf)'"
+      }'
+    ```
+    
+    <Tip>
+    For larger files, use the multipart upload endpoints:
+    - `POST /drive/v1/upload/files/start` - Start multipart upload
+    - `PUT /drive/v1/upload/files/multipart` - Upload chunks
+    - `PUT /drive/v1/upload/files/completed` - Complete upload
+    </Tip>
+  </Step>
+  
+  <Step title="Verify Upload">
+    Check your S3 bucket to confirm the file was uploaded:
+    ```bash
+    aws s3 ls s3://nimbus-drive/files/
+    ```
+  </Step>
+</Steps>
+
+## Step 6: Query Documents with AI
+
+<Steps>
+  <Step title="Wait for Vectorization">
+    The vectorize Lambda automatically processes uploaded documents and creates embeddings in MongoDB Atlas.
+    
+    <Info>
+    Documents are split into chunks of 520 characters with 100 character overlap for optimal retrieval.
+    </Info>
+  </Step>
+  
+  <Step title="Query Your Document">
+    ```bash
+    curl -X POST https://your-api-gateway-url/rag/v1/documents/my-document.pdf \
+      -H "Authorization: Bearer $AUTH_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "question": "What are the main topics covered in this document?"
+      }'
+    ```
+  </Step>
+  
+  <Step title="Review the Response">
+    The API returns an AI-generated answer with page references:
+    ```json
+    {
+      "answer": "The document covers three main topics: cloud architecture, microservices design, and vector databases. These topics are discussed in detail with practical examples and implementation strategies (page number: 3)."
+    }
+    ```
+  </Step>
+</Steps>
+
+## Understanding the Query Flow
+
+Here's how the RAG query service processes your questions:
+
+```python rag-service/rag.query/src/main.py
+@app.post("/documents/{doc_id}")
+async def analyze_document(
+    doc_id: Annotated[Path, str], 
+    query: Annotated[QueryDocument, Body],
+    db: Annotated[MongoDBAtlasVectorSearch, Depends(get_vector_db)]
+):
+    # Initialize Google Gemini chat model
+    chat = ChatGoogleGenerativeAI()
+
+    # Create retriever with similarity threshold
+    retriever = db.as_retriever(
+        search_type="similarity_score_threshold",
+        search_kwargs={"k": 5, "score_threshold": 0.6},
+        filter={"doc_id": doc_id}
+    )
+    
+    # Retrieve relevant document chunks
+    relevant_docs = retriever.invoke(query.question)
+
+    # Generate answer with context
+    context = "\n\n".join([doc.page_content for doc in relevant_docs])
+    response = chat.invoke(chat_prompt_template.format_messages(
+        context=context, question=query.question
+    ))
+
+    return {"answer": response.content}
+```
+
+<Note>
+The system retrieves the top 5 most relevant chunks with a similarity score above 0.6 using cosine similarity.
+</Note>
+
+## API Endpoints Reference
+
+Here are the available endpoints from the Document Service:
+
+```go document-service/internal/router/router.go
+func SetupRoutes(app *fiber.App, s3Client aws.S3ClientAPI) {
+    v1 := app.Group("drive/v1")
+
+    // Single file upload (< 10MB)
+    v1.Post("/upload/files", uploadHandler.UploadFileHandler)
+    
+    // Multipart upload for large files
+    v1.Post("/upload/files/start", uploadHandler.StartMultipartUploadHandler)
+    v1.Put("/upload/files/multipart", uploadHandler.UploadChunkHandler)
+    v1.Put("/upload/files/completed", uploadHandler.CompleteMultipartUploadHandler)
+}
+```
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Architecture Guide" icon="diagram-project" href="/architecture">
+    Understand the system architecture and data flow
+  </Card>
+  
+  <Card title="API Reference" icon="code" href="/api/upload/single-file">
+    Explore detailed API documentation
+  </Card>
+</CardGroup>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="Authentication Errors">
+    If you receive 401/403 errors:
+    - Verify your Supabase JWT token is valid and not expired
+    - Check that AWS Secrets Manager has the correct credentials
+    - Ensure the Lambda authorizer has permissions to access Secrets Manager
+  </Accordion>
+  
+  <Accordion title="Upload Failures">
+    If uploads fail:
+    - Check the file size (must be < 10MB for single upload)
+    - Verify S3 bucket exists and is accessible
+    - Ensure the document service has proper AWS credentials
+  </Accordion>
+  
+  <Accordion title="Query Returns No Results">
+    If queries return "I don't know":
+    - Wait for vectorization to complete (check Lambda logs)
+    - Verify MongoDB Atlas connection and vector search index
+    - Try lowering the similarity threshold from 0.6 to 0.4
+  </Accordion>
+</AccordionGroup>

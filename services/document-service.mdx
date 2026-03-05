@@ -1,0 +1,437 @@
+---
+title: Document Service
+description: Go/Fiber microservice for handling file uploads with S3 integration
+---
+
+The Document Service is a high-performance Go microservice built with Fiber framework that handles file uploads to Amazon S3. It supports both single-file uploads and multipart uploads for large files.
+
+## Architecture
+
+The service is built with a clean architecture pattern:
+
+```
+document-service/
+├── cmd/api/           # Application entry point
+├── internal/
+│   ├── handlers/      # HTTP request handlers
+│   ├── models/        # Request/response models
+│   └── router/        # Route definitions
+└── pkg/
+    ├── aws/           # S3 client implementation
+    ├── config.go      # Configuration management
+    └── supabase.go    # Supabase integration
+```
+
+## Main Application
+
+The service initializes a Fiber app with optimized JSON encoding using Sonic and configures the S3 client.
+
+```go main.go
+package main
+
+import (
+	"context"
+	"nimbus-document-upload-service/internal/router"
+	aws_util "nimbus-document-upload-service/pkg/aws"
+	"os"
+
+	"github.com/bytedance/sonic"
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/compress"
+	"github.com/gofiber/fiber/v2/middleware/etag"
+	"github.com/gofiber/fiber/v2/middleware/healthcheck"
+)
+
+func main() {
+	app := fiber.New(fiber.Config{
+		JSONEncoder: sonic.Marshal,
+		JSONDecoder: sonic.Unmarshal,
+	})
+
+	s3Client, err := aws_util.NewS3Client(
+		context.TODO(),
+		os.Getenv("AWS_S3_BUCKET_NAME"),
+		os.Getenv("AWS_REGION"),
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	router.SetupRoutes(app, s3Client)
+	app.Use(healthcheck.New())
+	app.Use(etag.New())
+	app.Use(compress.New())
+
+	app.Listen(os.Getenv("APP_PORT"))
+}
+```
+
+## API Routes
+
+The service exposes a versioned REST API under `/drive/v1`:
+
+```go router.go
+func SetupRoutes(app *fiber.App, s3Client aws.S3ClientAPI) {
+	uploadHandler := handlers.NewUploadHandler(s3Client)
+
+	v1 := app.Group("drive/v1")
+
+	v1.Post("/upload/files/start", uploadHandler.StartMultipartUploadHandler)
+	v1.Put("/upload/files/multipart", uploadHandler.UploadChunkHandler)
+	v1.Put("/upload/files/completed", uploadHandler.CompleteMultipartUploadHandler)
+	v1.Post("/upload/files", uploadHandler.UploadFileHandler)
+}
+```
+
+### Endpoints
+
+<CodeGroup>
+
+```bash Single File Upload
+POST /drive/v1/upload/files
+Content-Type: application/json
+
+{
+  "filename": "document.pdf",
+  "content": "<base64-encoded-content>"
+}
+```
+
+```bash Start Multipart Upload
+POST /drive/v1/upload/files/start
+Content-Type: application/json
+
+{
+  "filename": "large-file.zip"
+}
+
+Response:
+{
+  "upload_id": "abc123...",
+  "filename": "large-file.zip",
+  "status": "started"
+}
+```
+
+```bash Upload Chunk
+PUT /drive/v1/upload/files/multipart
+Content-Type: application/json
+
+{
+  "filename": "large-file.zip",
+  "upload_id": "abc123...",
+  "chunk_number": 1,
+  "chunk_data": "<base64-encoded-chunk>"
+}
+```
+
+```bash Complete Upload
+PUT /drive/v1/upload/files/completed
+Content-Type: application/json
+
+{
+  "filename": "large-file.zip",
+  "upload_id": "abc123...",
+  "parts": [
+    {"part_number": 1, "etag": "etag1"},
+    {"part_number": 2, "etag": "etag2"}
+  ]
+}
+```
+
+</CodeGroup>
+
+## Upload Handlers
+
+The service implements four main upload operations:
+
+### Single File Upload
+
+```go upload_handler.go
+func (h *UploadHandler) UploadFileHandler(c *fiber.Ctx) error {
+	uploadRequest := new(req.UploadRequest)
+	if err := c.BodyParser(uploadRequest); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error":  "Failed to parse upload request",
+			"detail": err.Error(),
+		})
+	}
+
+	if len(uploadRequest.Content) > 10*1024*1024 { // 10 MB limit
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "File exceeds the maximum allowed size of 10MB",
+		})
+	}
+
+	objectKey := fmt.Sprintf("%s/%s", basePath, uploadRequest.FileName)
+	_, err := h.s3Client.UploadFile(c.Context(), objectKey, &uploadRequest.Content)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error":  "Failed to upload file",
+			"detail": err.Error(),
+		})
+	}
+
+	return c.JSON(fiber.Map{
+		"message": "File uploaded successfully",
+	})
+}
+```
+
+<Note>
+Single file uploads are limited to 10MB. For larger files, use the multipart upload flow.
+</Note>
+
+### Multipart Upload Flow
+
+<Tabs>
+  <Tab title="Start Upload">
+    Initiates a multipart upload session and returns an `upload_id`:
+
+    ```go
+    func (h *UploadHandler) StartMultipartUploadHandler(c *fiber.Ctx) error {
+        startRequestPayload := new(req.StartUploadRequest)
+        if err := c.BodyParser(&startRequestPayload); err != nil {
+            return c.Status(fiber.ErrBadRequest.Code).JSON(fiber.Map{
+                "error":  "Failed to parse upload request",
+                "detail": err.Error(),
+            })
+        }
+
+        objectKey := fmt.Sprintf("%s/%s", basePath, startRequestPayload.FileName)
+        response, err := h.s3Client.CreateMultipartUpload(ctx, objectKey)
+
+        return c.JSON(fiber.Map{
+            "upload_id": *response.UploadId,
+            "filename":  startRequestPayload.FileName,
+            "status":    "started",
+        })
+    }
+    ```
+  </Tab>
+  <Tab title="Upload Chunks">
+    Uploads individual chunks with part numbers:
+
+    ```go
+    func (h *UploadHandler) UploadChunkHandler(c *fiber.Ctx) error {
+        uploadChunkRequest := new(req.UploadChunkRequest)
+        if err := c.BodyParser(uploadChunkRequest); err != nil {
+            return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+                "error":  "Failed to parse upload chunk request",
+                "detail": err.Error(),
+            })
+        }
+
+        if len(uploadChunkRequest.ChunkContent) > 10*1024*1024 {
+            return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+                "error": "ChunkContent exceeds the maximum allowed size of 10MB",
+            })
+        }
+
+        objectKey := fmt.Sprintf("%s/%s", basePath, uploadChunkRequest.FileName)
+        _, err := h.s3Client.UploadPart(
+            c.Context(),
+            objectKey,
+            uploadChunkRequest.UploadID,
+            uploadChunkRequest.ChunkNumber,
+            uploadChunkRequest.ChunkContent
+        )
+
+        return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+            "message": "Chunk uploaded successfully",
+        })
+    }
+    ```
+  </Tab>
+  <Tab title="Complete Upload">
+    Finalizes the multipart upload by combining all parts:
+
+    ```go
+    func (h *UploadHandler) CompleteMultipartUploadHandler(c *fiber.Ctx) error {
+        uploadCompleteRequest := new(req.UploadCompleteRequest)
+        if err := c.BodyParser(uploadCompleteRequest); err != nil {
+            return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+                "error":  "Failed to parse upload complete request",
+                "detail": err.Error(),
+            })
+        }
+
+        objectKey := fmt.Sprintf("%s/%s", basePath, uploadCompleteRequest.FileName)
+        parts := make([]types.CompletedPart, len(uploadCompleteRequest.PartETags))
+
+        for i, part := range uploadCompleteRequest.PartETags {
+            parts[i] = types.CompletedPart{
+                ETag:       &part.ETag,
+                PartNumber: &part.PartNumber,
+            }
+        }
+
+        _, err := h.s3Client.CompleteMultipartUpload(
+            c.Context(),
+            objectKey,
+            uploadCompleteRequest.UploadID,
+            parts
+        )
+
+        return c.JSON(fiber.Map{
+            "message": "Upload completed successfully",
+        })
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## S3 Client
+
+The service uses a custom S3 client wrapper that implements the `S3ClientAPI` interface:
+
+```go s3_util.go
+type S3ClientAPI interface {
+	UploadFile(ctx context.Context, objectKey string, data *[]byte) (*s3.PutObjectOutput, error)
+	CreateMultipartUpload(ctx context.Context, objectKey string) (*s3.CreateMultipartUploadOutput, error)
+	UploadPart(ctx context.Context, objectKey string, uploadID string, partNumber int32, data []byte) (*s3.UploadPartOutput, error)
+	CompleteMultipartUpload(ctx context.Context, objectKey string, uploadID string, parts []types.CompletedPart) (*s3.CompleteMultipartUploadOutput, error)
+	CreatePresignedURL(objectKey string) (string, error)
+}
+
+type S3Client struct {
+	Client        *s3.Client
+	bucketName    string
+	region        string
+	PresignClient *s3.PresignClient
+}
+
+func NewS3Client(ctx context.Context, bucketName string, region string) (S3ClientAPI, error) {
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	if err != nil {
+		return nil, err
+	}
+
+	client := s3.NewFromConfig(cfg)
+	presignClient := s3.NewPresignClient(client)
+
+	return &S3Client{
+		Client:        client,
+		PresignClient: presignClient,
+		bucketName:    bucketName,
+		region:        region,
+	}, nil
+}
+```
+
+### Presigned URLs
+
+The client can generate presigned URLs for direct browser uploads:
+
+```go
+func (s *S3Client) CreatePresignedURL(objectKey string) (string, error) {
+	presignedUrl, err := s.PresignClient.PresignPutObject(
+		context.TODO(),
+		&s3.PutObjectInput{
+			Bucket: aws.String(s.bucketName),
+			Key:    aws.String(objectKey),
+		},
+		func(opts *s3.PresignOptions) {
+			opts.Expires = time.Duration(15 * time.Minute)
+		},
+	)
+
+	return presignedUrl.URL, nil
+}
+```
+
+<Note>
+Presigned URLs expire after 15 minutes for security purposes.
+</Note>
+
+## Configuration
+
+The service supports loading configuration from environment variables or AWS Secrets Manager:
+
+```go config.go
+type Config struct {
+	SupabaseURL string `json:"SUPABASE_URL"`
+	SupabaseKey string `json:"SUPABASE_KEY"`
+}
+
+func LoadConfig(path string) (*Config, error) {
+	if os.Getenv("CONFIG_SOURCE") == "AWS" {
+		return loadConfigFromAWS()
+	}
+	return loadConfigFromEnv(path)
+}
+```
+
+### Environment Variables
+
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `AWS_S3_BUCKET_NAME` | S3 bucket for file storage | Yes |
+| `AWS_REGION` | AWS region | Yes |
+| `APP_PORT` | Service port (e.g., `:8080`) | Yes |
+| `CONFIG_SOURCE` | Set to `AWS` to use Secrets Manager | No |
+| `SECRET_NAME` | AWS Secrets Manager secret name | If using AWS config |
+| `SUPABASE_URL` | Supabase project URL | Yes |
+| `SUPABASE_KEY` | Supabase anon key | Yes |
+
+## Dependencies
+
+Key dependencies from `go.mod`:
+
+```go
+require (
+	github.com/aws/aws-sdk-go-v2 v1.41.1
+	github.com/aws/aws-sdk-go-v2/config v1.32.7
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.95.1
+	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.41.0
+	github.com/bytedance/sonic v1.14.2  // Fast JSON encoder
+	github.com/gofiber/fiber/v2 v2.52.10
+	github.com/joho/godotenv v1.5.1
+	github.com/supabase-community/supabase-go v0.0.4
+)
+```
+
+## File Storage Structure
+
+Files are stored in S3 with the following structure:
+
+```
+s3://bucket-name/
+└── files/
+    ├── document1.pdf
+    ├── image.png
+    └── large-file.zip
+```
+
+All uploaded files are prefixed with `files/` in the S3 bucket.
+
+## Error Handling
+
+The service returns standardized error responses:
+
+```json
+{
+  "error": "Failed to upload file",
+  "detail": "S3 connection timeout"
+}
+```
+
+## Health Check
+
+The service includes a health check endpoint provided by Fiber middleware:
+
+```bash
+GET /livez
+GET /readyz
+```
+
+## Testing
+
+The service includes unit tests for handlers in `tests/handlers_test/upload_handler_test.go`.
+
+## Performance Optimizations
+
+- **Sonic JSON**: Uses ByteDance's Sonic for faster JSON encoding/decoding
+- **ETag middleware**: Enables HTTP caching
+- **Compression**: Automatic response compression
+- **Multipart uploads**: Efficient handling of large files

@@ -1,0 +1,438 @@
+---
+title: 'Service Configuration'
+description: 'Configure environment variables and secrets for NimbusDrive services'
+---
+
+NimbusDrive services require various environment variables and secrets for proper operation. This guide covers configuration for each service.
+
+## Configuration Overview
+
+Each service has different configuration requirements:
+
+<CardGroup cols={3}>
+  <Card title="Document Service" icon="file">
+    Go service for file uploads
+  </Card>
+  <Card title="RAG Services" icon="brain">
+    Python services for AI features
+  </Card>
+  <Card title="UI Service" icon="window">
+    React frontend application
+  </Card>
+</CardGroup>
+
+## Document Service (Go)
+
+The document service handles file uploads to S3 and integrates with Supabase for authentication.
+
+### Environment Variables
+
+```bash .env
+# AWS Configuration
+AWS_REGION=us-east-1
+AWS_S3_BUCKET_NAME=nimbus-drive
+
+# Supabase Authentication
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_KEY=your-service-role-key
+
+# Application Configuration
+APP_PORT=:8000
+
+# Configuration Source (for production)
+CONFIG_SOURCE=AWS
+SECRET_NAME=nimbus/supabase
+```
+
+### Configuration Loading
+
+The document service supports two configuration sources:
+
+<CodeGroup>
+```go Environment Variables (Development)
+func loadConfigFromEnv(path string) (*Config, error) {
+    if err := godotenv.Load(path); err != nil {
+        // Handle error
+    }
+
+    cfg := &Config{
+        SupabaseURL: os.Getenv("SUPABASE_URL"),
+        SupabaseKey: os.Getenv("SUPABASE_KEY"),
+    }
+
+    return cfg, nil
+}
+```
+
+```go AWS Secrets Manager (Production)
+func loadConfigFromAWS() (*Config, error) {
+    secretName := os.Getenv("SECRET_NAME")
+
+    config, err := config.LoadDefaultConfig(context.TODO())
+    if err != nil {
+        return nil, err
+    }
+
+    svc := secretsmanager.NewFromConfig(config)
+
+    input := &secretsmanager.GetSecretValueInput{
+        SecretId: aws.String(secretName),
+    }
+
+    result, err := svc.GetSecretValue(context.TODO(), input)
+    if err != nil {
+        return nil, err
+    }
+
+    var cfg Config
+    if err := json.Unmarshal([]byte(*result.SecretString), &cfg); err != nil {
+        return nil, err
+    }
+
+    return &cfg, nil
+}
+```
+</CodeGroup>
+
+### S3 Client Configuration
+
+The S3 client is configured with region and bucket name:
+
+```go document-service/cmd/api/main.go
+s3Client, err := aws_util.NewS3Client(
+    context.TODO(),
+    os.Getenv("AWS_S3_BUCKET_NAME"),
+    os.Getenv("AWS_REGION"),
+)
+if err != nil {
+    panic(err)
+}
+```
+
+<Accordion title="S3 Client Features">
+  The S3 client supports:
+  - Single-part uploads for small files
+  - Multipart uploads for large files
+  - Presigned URL generation (15-minute expiry)
+  - Automatic retry and error handling
+</Accordion>
+
+## RAG Query Service (Python)
+
+The RAG query service provides AI-powered document search using MongoDB Atlas vector search.
+
+### Environment Variables
+
+```bash .env
+# MongoDB Atlas Configuration
+MONGO_URI=mongodb+srv://user:password@cluster0.xxxxx.mongodb.net/
+MONGO_DB=nimbus
+MONGO_COLLECTION=documents
+MONGO_VECTOR_INDEX=vector_index
+
+# Google AI Configuration
+GOOGLE_API_KEY=your-google-ai-api-key
+```
+
+### Configuration Schema
+
+The service uses Pydantic for configuration management:
+
+```python rag-service/rag.query/src/config.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty="ignore"
+    )
+
+    mongo_uri: str
+    mongo_db: str
+    mongo_collection: str
+    mongo_vector_index: str
+
+    google_api_key: str
+
+settings = Settings()
+```
+
+<Steps>
+  <Step title="MongoDB Atlas Connection">
+    The service connects to MongoDB Atlas using the connection URI:
+    - Replace `user` and `password` with your database credentials
+    - Ensure the database user has read/write permissions
+    - Verify network access is configured for your deployment environment
+  </Step>
+  
+  <Step title="Vector Search Index">
+    Create a vector search index named `vector_index` with:
+    - Dimensions: 3072 (for Gemini embeddings)
+    - Similarity: cosine
+  </Step>
+  
+  <Step title="Google AI API Key">
+    The service uses Google Generative AI for embeddings:
+    - Model: `models/gemini-embedding-001`
+    - 3072-dimensional embeddings
+    - Obtain key from [Google AI Studio](https://aistudio.google.com/)
+  </Step>
+</Steps>
+
+## RAG Vectorize Service (Python)
+
+The vectorize service processes documents from S3 and stores embeddings in MongoDB.
+
+### Environment Variables
+
+```bash .env
+# MongoDB Atlas Configuration
+MONGODB_URI=mongodb+srv://user:password@cluster0.xxxxx.mongodb.net/
+MONGODB_DB=nimbus
+MONGODB_COLLECTION=documents
+MONGODB_VECTOR_INDEX=vector_index
+
+# Google AI Configuration
+GOOGLE_API_KEY=your-google-ai-api-key
+
+# AWS S3 Configuration
+AWS_REGION=us-east-1
+AWS_S3_BUCKET_NAME=nimbus-drive
+```
+
+### Lambda Handler Configuration
+
+The vectorize service runs as an event-driven Lambda function:
+
+```python rag-service/rag.vectorize/handler.py
+import os
+from langchain_google_genai.embeddings import GoogleGenerativeAIEmbeddings
+from langchain_mongodb import MongoDBAtlasVectorSearch
+from pymongo import MongoClient
+
+embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+
+client = MongoClient(os.getenv("MONGODB_URI"))
+db = client[os.getenv("MONGODB_DB")]
+collection = db[os.getenv("MONGODB_COLLECTION")]
+atlas_vector_search_index = os.getenv("MONGODB_VECTOR_INDEX")
+
+vector_store = MongoDBAtlasVectorSearch(
+    collection=collection,
+    embedding=embeddings,
+    index_name=atlas_vector_search_index,
+    relevance_score_fn="cosine",
+)
+
+def handler(event, context):
+    # Load document from S3
+    # Split into chunks (520 chars, 100 overlap)
+    # Generate embeddings
+    # Store in MongoDB
+    pass
+```
+
+<Accordion title="Document Processing Pipeline">
+  1. **Load**: Document is loaded from S3 using LangChain S3FileLoader
+  2. **Split**: Document is split into chunks (520 characters with 100 character overlap)
+  3. **Embed**: Each chunk is embedded using Gemini embeddings (3072 dimensions)
+  4. **Store**: Embeddings are stored in MongoDB Atlas with metadata
+</Accordion>
+
+## API Gateway Authorizer
+
+The Lambda authorizer validates Supabase JWT tokens.
+
+### AWS Secrets Manager Configuration
+
+The authorizer reads configuration from AWS Secrets Manager:
+
+```python apigateway/authorizer/settings.py
+from pydantic_settings_aws import SecretsManagerBaseSettings
+
+class AWSSecretsSettings(SecretsManagerBaseSettings):
+    secrets_name = "nimbus/supabase"
+    region_name = "us-east-1"
+
+    SUPABASE_URL: str
+    SUPABASE_ANON_KEY: str
+    SUPABASE_JWT_SECRET: str
+
+settings = AWSSecretsSettings()
+```
+
+### Secret Structure
+
+The secret in AWS Secrets Manager should contain:
+
+```json
+{
+  "SUPABASE_URL": "https://your-project.supabase.co",
+  "SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+  "SUPABASE_JWT_SECRET": "your-jwt-secret-key"
+}
+```
+
+<Warning>
+  Never commit secrets to version control. Use AWS Secrets Manager or environment variables for sensitive data.
+</Warning>
+
+## Nimbus UI (React/TypeScript)
+
+The frontend application requires API endpoints and public keys.
+
+### Environment Variables
+
+```bash .env
+# API Gateway Endpoint
+VITE_API_GATEWAY_URL=https://<api-id>.execute-api.us-east-1.amazonaws.com/prod
+
+# Supabase Configuration
+VITE_SUPABASE_URL=https://your-project.supabase.co
+VITE_SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+
+# Service Endpoints
+VITE_DOCUMENT_SERVICE_URL=http://localhost:8000
+VITE_RAG_SERVICE_URL=http://localhost:8001
+```
+
+<Note>
+  Vite requires environment variables to be prefixed with `VITE_` to be accessible in the browser.
+</Note>
+
+## Secrets Management Best Practices
+
+<Steps>
+  <Step title="Use Appropriate Storage">
+    <CodeGroup>
+    ```bash Development
+    # Use .env files (never commit)
+    SUPABASE_URL=https://...
+    SUPABASE_KEY=...
+    ```
+    
+    ```bash Production
+    # Use AWS Secrets Manager
+    aws secretsmanager create-secret \
+      --name nimbus/supabase \
+      --secret-string '{"SUPABASE_URL":"...","SUPABASE_KEY":"..."}'
+    ```
+    </CodeGroup>
+  </Step>
+  
+  <Step title="Rotate Secrets Regularly">
+    - Update Supabase JWT secrets periodically
+    - Rotate API keys every 90 days
+    - Use AWS Secrets Manager rotation for automated rotation
+  </Step>
+  
+  <Step title="Limit Access">
+    - Use IAM policies to restrict secret access
+    - Grant least-privilege permissions
+    - Audit secret access using CloudTrail
+  </Step>
+  
+  <Step title="Environment Separation">
+    Maintain separate configurations for:
+    - Development (local .env files)
+    - Staging (AWS Secrets Manager)
+    - Production (AWS Secrets Manager with strict IAM)
+  </Step>
+</Steps>
+
+## Configuration Checklist
+
+Before deploying, ensure you have configured:
+
+<Accordion title="AWS Resources">
+  - [ ] S3 bucket names: `nimbus-drive` and `nimbus-thumbnails-drive`
+  - [ ] AWS region: `us-east-1`
+  - [ ] AWS credentials with appropriate IAM permissions
+  - [ ] Secrets Manager secret: `nimbus/supabase`
+</Accordion>
+
+<Accordion title="Supabase">
+  - [ ] Supabase project URL
+  - [ ] Supabase anon key
+  - [ ] Supabase JWT secret
+  - [ ] Database schema and tables
+</Accordion>
+
+<Accordion title="MongoDB Atlas">
+  - [ ] MongoDB connection URI
+  - [ ] Database name: `nimbus`
+  - [ ] Collection name: `documents`
+  - [ ] Vector search index created (3072 dimensions, cosine similarity)
+  - [ ] Network access configured
+</Accordion>
+
+<Accordion title="Google AI">
+  - [ ] Google AI API key
+  - [ ] API quota sufficient for expected usage
+  - [ ] Gemini embedding model access enabled
+</Accordion>
+
+<Accordion title="Service Ports">
+  - [ ] Document Service: 8000
+  - [ ] RAG Query Service: 8001
+  - [ ] Nimbus UI: 5173
+</Accordion>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="Document Service Can't Connect to S3">
+    **Problem**: Service fails to upload files to S3
+    
+    **Solutions**:
+    - Verify `AWS_S3_BUCKET_NAME` and `AWS_REGION` are set correctly
+    - Check IAM credentials have `s3:PutObject` permission
+    - Ensure bucket exists and is in the specified region
+    - For LocalStack: Verify endpoint URL is configured
+  </Accordion>
+  
+  <Accordion title="RAG Service MongoDB Connection Errors">
+    **Problem**: Cannot connect to MongoDB Atlas
+    
+    **Solutions**:
+    - Verify connection URI format is correct
+    - Check database user credentials
+    - Ensure IP address is whitelisted in MongoDB Atlas
+    - Test connection using MongoDB Compass
+    - Check network access configuration
+  </Accordion>
+  
+  <Accordion title="API Gateway Authorization Fails">
+    **Problem**: 401 Unauthorized responses from API Gateway
+    
+    **Solutions**:
+    - Verify JWT token is valid and not expired
+    - Check `SUPABASE_JWT_SECRET` matches your Supabase project
+    - Ensure Authorization header format is correct: `Bearer <token>`
+    - Review Lambda authorizer CloudWatch logs
+    - Verify Secrets Manager secret is accessible
+  </Accordion>
+  
+  <Accordion title="Vector Search Not Working">
+    **Problem**: RAG queries return no results
+    
+    **Solutions**:
+    - Verify vector search index is created in MongoDB Atlas
+    - Check index dimensions match embedding dimensions (3072)
+    - Ensure documents have been vectorized
+    - Verify `MONGO_VECTOR_INDEX` name matches actual index name
+    - Test with MongoDB Atlas search tester
+  </Accordion>
+</AccordionGroup>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="API Reference" icon="code" href="/api/upload/single-file">
+    Explore the API endpoints
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    Learn about system architecture
+  </Card>
+</CardGroup>

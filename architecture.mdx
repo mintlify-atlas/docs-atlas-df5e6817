@@ -1,0 +1,568 @@
+---
+title: Architecture
+description: Deep dive into NimbusDrive's microservices architecture and data flow
+---
+
+## System Overview
+
+NimbusDrive is built on a cloud-native microservices architecture designed for scalability, security, and intelligent document processing. The system combines traditional cloud storage with advanced AI capabilities through vector search and large language models.
+
+## Architecture Diagram
+
+```mermaid
+graph TB
+    Client[Client Application]
+    
+    subgraph "AWS Cloud"
+        APIGateway[API Gateway]
+        Authorizer[Lambda Authorizer<br/>Python]
+        
+        subgraph "Services"
+            DocService[Document Service<br/>Go/Fiber]
+            QueryService[RAG Query Service<br/>Python/FastAPI]
+            VectorizeService[RAG Vectorize<br/>Lambda/Python]
+        end
+        
+        subgraph "Storage"
+            S3Files[(S3 Bucket<br/>nimbus-drive)]
+            S3Thumbs[(S3 Bucket<br/>nimbus-thumbnails)]
+            Secrets[Secrets Manager]
+        end
+    end
+    
+    subgraph "External Services"
+        Supabase[Supabase Auth]
+        MongoDB[(MongoDB Atlas<br/>Vector Store)]
+        Gemini[Google Gemini<br/>LLM + Embeddings]
+    end
+    
+    Client -->|HTTP Request| APIGateway
+    APIGateway -->|Validate Token| Authorizer
+    Authorizer -->|Fetch Secrets| Secrets
+    Authorizer -->|Verify JWT| Supabase
+    APIGateway -->|Route| DocService
+    APIGateway -->|Route| QueryService
+    
+    DocService -->|Store Files| S3Files
+    DocService -->|Store Thumbnails| S3Thumbs
+    S3Files -->|S3 Event| VectorizeService
+    
+    VectorizeService -->|Generate Embeddings| Gemini
+    VectorizeService -->|Store Vectors| MongoDB
+    
+    QueryService -->|Vector Search| MongoDB
+    QueryService -->|Generate Answer| Gemini
+```
+
+## Core Components
+
+### 1. API Gateway Layer
+
+The entry point for all requests, handling routing and authentication.
+
+<CodeGroup>
+```hcl iac/apigateway.tf
+# API Gateway REST API
+resource "aws_api_gateway_rest_api" "apigateway" {
+  name        = "NimbusApiGateway"
+  description = "API Gateway for Nimbus application"
+}
+
+# Lambda-based Token Authorizer
+resource "aws_api_gateway_authorizer" "lambda_auth" {
+  name                             = "SupabaseAuthorizer"
+  rest_api_id                      = aws_api_gateway_rest_api.apigateway.id
+  authorizer_uri                   = module.lambda_authorizer_function.lambda_function_invoke_arn
+  type                             = "TOKEN"
+  identity_source                  = "method.request.header.Authorization"
+  authorizer_result_ttl_in_seconds = 120
+  authorizer_credentials           = aws_iam_role.invocation_role.arn
+}
+```
+
+```python apigateway/authorizer/supabase_authorizer.py
+def handler(event: dict[str, Any], context):
+    """Lambda authorizer that validates Supabase JWT tokens"""
+    token = event.get("authorizationToken")
+    
+    if token.startswith("Bearer "):
+        token = token.replace("Bearer ", "")
+
+    try:
+        # Try HS256 verification first
+        payload = verify_token(token, algorithms=["HS256"])
+    except (jwt.InvalidAudienceError, jwt.InvalidSignatureError):
+        # Fallback to RS256 with JWKS
+        payload = _verify_rs256_token(token)
+
+    user_id = payload.get("sub")
+    return generate_policy(event, user_id=user_id)
+```
+</CodeGroup>
+
+<Info>
+**Authentication Flow**: API Gateway extracts the Authorization header, invokes the Lambda authorizer, which validates the JWT against Supabase, and returns an IAM policy allowing or denying the request.
+</Info>
+
+### 2. Document Service (Go/Fiber)
+
+Handles all file upload operations with support for both single and multipart uploads.
+
+**Technology Stack:**
+- **Framework**: Fiber v2 (Express-inspired Go web framework)
+- **JSON Processing**: Sonic (high-performance JSON library)
+- **AWS SDK**: AWS SDK for Go v2
+- **Configuration**: godotenv + AWS Secrets Manager
+
+**Key Features:**
+- Single file upload for files < 10MB
+- Multipart upload for large files
+- S3 integration with versioning
+- Health check endpoint
+- ETag and compression middleware
+
+<CodeGroup>
+```go document-service/cmd/api/main.go
+func main() {
+    app := fiber.New(fiber.Config{
+        JSONEncoder: sonic.Marshal,
+        JSONDecoder: sonic.Unmarshal,
+    })
+
+    // Initialize S3 client
+    s3Client, err := aws_util.NewS3Client(
+        context.TODO(),
+        os.Getenv("AWS_S3_BUCKET_NAME"),
+        os.Getenv("AWS_REGION"),
+    )
+    if err != nil {
+        panic(err)
+    }
+
+    // Setup routes and middleware
+    router.SetupRoutes(app, s3Client)
+    app.Use(healthcheck.New())
+    app.Use(etag.New())
+    app.Use(compress.New())
+
+    app.Listen(os.Getenv("APP_PORT"))
+}
+```
+
+```go document-service/internal/router/router.go
+func SetupRoutes(app *fiber.App, s3Client aws.S3ClientAPI) {
+    uploadHandler := handlers.NewUploadHandler(s3Client)
+    v1 := app.Group("drive/v1")
+
+    // Single upload endpoint
+    v1.Post("/upload/files", uploadHandler.UploadFileHandler)
+    
+    // Multipart upload endpoints
+    v1.Post("/upload/files/start", uploadHandler.StartMultipartUploadHandler)
+    v1.Put("/upload/files/multipart", uploadHandler.UploadChunkHandler)
+    v1.Put("/upload/files/completed", uploadHandler.CompleteMultipartUploadHandler)
+}
+```
+</CodeGroup>
+
+**Configuration Management:**
+
+```go document-service/pkg/config.go
+func LoadConfig(path string) (*Config, error) {
+    if os.Getenv("CONFIG_SOURCE") == "AWS" {
+        return loadConfigFromAWS()  // Load from Secrets Manager
+    }
+    return loadConfigFromEnv(path)  // Load from .env file
+}
+```
+
+<Tip>
+The service supports dual configuration modes: local `.env` files for development and AWS Secrets Manager for production.
+</Tip>
+
+### 3. RAG Query Service (Python/FastAPI)
+
+Processes natural language queries against uploaded documents using vector search and LLMs.
+
+**Technology Stack:**
+- **Framework**: FastAPI
+- **LLM Framework**: LangChain
+- **Vector Store**: MongoDB Atlas with vector search
+- **Embeddings**: Google Gemini embedding-001 (3072 dimensions)
+- **LLM**: Google Generative AI (Gemini)
+
+**Query Processing Pipeline:**
+
+```python rag-service/rag.query/src/main.py
+@app.post("/documents/{doc_id}")
+async def analyze_document(
+    doc_id: Annotated[Path, str], 
+    query: Annotated[QueryDocument, Body],
+    db: Annotated[MongoDBAtlasVectorSearch, Depends(get_vector_db)]
+):
+    # Initialize LLM
+    chat = ChatGoogleGenerativeAI()
+
+    # Configure retriever with similarity threshold
+    retriever = db.as_retriever(
+        search_type="similarity_score_threshold",
+        search_kwargs={"k": 5, "score_threshold": 0.6},
+        filter={"doc_id": doc_id}  # Filter by document ID
+    )
+    
+    # Retrieve top-k relevant chunks
+    relevant_docs = retriever.invoke(query.question)
+
+    # Build prompt with context
+    prompt = """
+    Use the following context to answer the question:
+
+    {context}
+
+    Question: {question}
+    Answer the question as accurately as possible. 
+    If the answer is not contained within the context, respond with "I don't know."
+    Provide a concise and clear answer.
+    Add the page number at the end of the answer in this format (page number: X).
+    """
+
+    # Generate answer
+    context = "\n\n".join([doc.page_content for doc in relevant_docs])
+    response = chat.invoke(
+        chat_prompt_template.format_messages(
+            context=context, 
+            question=query.question
+        )
+    )
+
+    return {"answer": response.content}
+```
+
+<Note>
+**Retrieval Strategy**: The service retrieves the top 5 most semantically similar chunks with a cosine similarity score ≥ 0.6, ensuring high-quality context for answer generation.
+</Note>
+
+### 4. RAG Vectorize Service (Lambda/Python)
+
+Automatically processes uploaded documents and generates vector embeddings for semantic search.
+
+**Technology Stack:**
+- **Runtime**: AWS Lambda (Python 3.13)
+- **Trigger**: S3 event notifications
+- **Document Loading**: LangChain S3FileLoader
+- **Text Splitting**: RecursiveCharacterTextSplitter
+- **Embeddings**: Google Gemini embedding-001
+
+**Vectorization Process:**
+
+```python rag-service/rag.vectorize/handler.py
+def handler(event, context):
+    # Load document from S3
+    s3loader = S3FileLoader(
+        bucket="nimbus-drive", 
+        key="files/document.pdf",
+        region_name="us-east-1"
+    )
+    doc_loaded = load_doc(s3loader, {})
+
+    # Split document into chunks
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=520,      # 520 characters per chunk
+        chunk_overlap=100    # 100 character overlap
+    )
+    docs = splitter.split_documents(doc_loaded)
+
+    # Generate embeddings and store in MongoDB Atlas
+    vector_store.add_documents(docs)
+
+    return {"status": 200, "body": ""}
+```
+
+<Info>
+**Chunking Strategy**: Documents are split into 520-character chunks with 100-character overlap to maintain context continuity while optimizing for retrieval granularity.
+</Info>
+
+### 5. Storage Layer
+
+**AWS S3 Buckets:**
+
+```hcl iac/s3.tf
+module "s3_bucket_files" {
+  source = "terraform-aws-modules/s3-bucket/aws"
+  bucket = "nimbus-drive"
+
+  control_object_ownership = true
+  object_ownership         = "ObjectWriter"
+
+  versioning = {
+    enabled = true  # Keep version history
+  }
+}
+
+module "s3_bucket_thumbnails" {
+  source = "terraform-aws-modules/s3-bucket/aws"
+  bucket = "nimbus-thumbnails-drive"
+
+  control_object_ownership = true
+  object_ownership         = "ObjectWriter"
+  
+  versioning = {
+    enabled = true
+  }
+}
+```
+
+**MongoDB Atlas Vector Store:**
+
+```python rag-service/rag.vectorize/handler.py
+# Initialize MongoDB connection
+client = MongoClient(os.getenv("MONGODB_URI"))
+db = client[os.getenv("MONGODB_DB")]
+collection = db[os.getenv("MONGODB_COLLECTION")]
+
+# Create vector search store
+vector_store = MongoDBAtlasVectorSearch(
+    collection=collection,
+    embedding=GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001"),
+    index_name=atlas_vector_search_index,
+    relevance_score_fn="cosine"
+)
+
+# Create vector search index (3072 dimensions for Gemini)
+vector_store.create_vector_search_index(dimensions=3072)
+```
+
+## Data Flow
+
+### Upload Flow
+
+<Steps>
+  <Step title="Client Request">
+    Client sends file upload request with JWT token in Authorization header
+  </Step>
+  
+  <Step title="Authentication">
+    API Gateway invokes Lambda authorizer to validate Supabase JWT token
+  </Step>
+  
+  <Step title="Authorization">
+    Authorizer returns IAM policy (Allow/Deny) based on token validity
+  </Step>
+  
+  <Step title="Upload Processing">
+    Document Service receives the request and uploads file to S3
+  </Step>
+  
+  <Step title="Event Trigger">
+    S3 emits event notification triggering the Vectorize Lambda
+  </Step>
+  
+  <Step title="Vectorization">
+    Lambda loads document, splits into chunks, generates embeddings, and stores in MongoDB
+  </Step>
+</Steps>
+
+### Query Flow
+
+<Steps>
+  <Step title="Query Request">
+    Client sends natural language question with document ID
+  </Step>
+  
+  <Step title="Authentication">
+    API Gateway validates JWT token via Lambda authorizer
+  </Step>
+  
+  <Step title="Vector Search">
+    RAG Query Service performs similarity search in MongoDB Atlas
+  </Step>
+  
+  <Step title="Retrieval">
+    Top 5 most relevant chunks (similarity score ≥ 0.6) are retrieved
+  </Step>
+  
+  <Step title="Answer Generation">
+    Google Gemini generates contextual answer based on retrieved chunks
+  </Step>
+  
+  <Step title="Response">
+    Answer with page reference is returned to client
+  </Step>
+</Steps>
+
+## Security Architecture
+
+### Authentication & Authorization
+
+<AccordionGroup>
+  <Accordion title="JWT Token Validation">
+    The Lambda authorizer supports two JWT algorithms:
+    
+    - **HS256**: Symmetric signing with shared secret
+    - **RS256**: Asymmetric signing with public/private key pair (fetched from Supabase JWKS endpoint)
+    
+    ```python
+    def _verify_rs256_token(token: str) -> dict[str, any]:
+        jwks_url = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
+        headers = {"apikey": SUPABASE_ANON_KEY}
+        
+        res = requests.get(jwks_url, headers=headers)
+        jwks = res.json()
+        
+        unverified_header = jwt.get_unverified_header(token)
+        kid = unverified_header.get("kid")
+        
+        key = next((k for k in jwks["keys"] if k["kid"] == kid), None)
+        public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key))
+        
+        return verify_token(
+            token, 
+            public_key=public_key, 
+            algorithms=["RS256"],
+            options={"verify_exp": True}
+        )
+    ```
+  </Accordion>
+  
+  <Accordion title="IAM Policy Generation">
+    The authorizer generates dynamic IAM policies:
+    
+    ```python
+    def generate_policy(event, user_id=None, reason=None):
+        if user_id:
+            return {
+                "principalId": user_id,
+                "policyDocument": {
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Action": "execute-api:Invoke",
+                        "Effect": "Allow",
+                        "Resource": event["methodArn"]
+                    }]
+                },
+                "context": {"user": user_id}
+            }
+        else:
+            return {
+                "principalId": "unauthorized",
+                "policyDocument": {
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Action": "execute-api:Invoke",
+                        "Effect": "Deny",
+                        "Resource": "*"
+                    }]
+                },
+                "context": {"error": reason}
+            }
+    ```
+  </Accordion>
+  
+  <Accordion title="Secrets Management">
+    Credentials are stored in AWS Secrets Manager and accessed securely:
+    
+    - Supabase credentials stored in secret `nimbus/supabase`
+    - Lambda functions use IAM roles with least-privilege access
+    - No hardcoded credentials in code or configuration files
+  </Accordion>
+</AccordionGroup>
+
+### Network Security
+
+- **API Gateway**: Rate limiting and throttling
+- **Lambda Functions**: VPC integration (optional)
+- **S3 Buckets**: Private by default with IAM-based access
+- **MongoDB Atlas**: IP whitelist and database authentication
+
+## Scalability Considerations
+
+<CardGroup cols={2}>
+  <Card title="Horizontal Scaling" icon="arrows-left-right">
+    - Document Service: Deploy multiple instances behind load balancer
+    - RAG Query Service: Scale FastAPI workers with container orchestration
+    - Lambda Functions: Automatic scaling based on triggers
+  </Card>
+  
+  <Card title="Performance Optimization" icon="gauge-high">
+    - API Gateway caching (120s TTL for auth)
+    - S3 multipart upload for large files
+    - MongoDB Atlas auto-sharding
+    - Vector search index optimization
+  </Card>
+  
+  <Card title="Cost Optimization" icon="dollar-sign">
+    - S3 lifecycle policies for old versions
+    - Lambda concurrency limits
+    - MongoDB Atlas M10+ clusters for production
+    - API Gateway request batching
+  </Card>
+  
+  <Card title="Reliability" icon="shield-check">
+    - S3 versioning for data recovery
+    - Multi-AZ deployment for services
+    - MongoDB Atlas automatic backups
+    - CloudWatch monitoring and alarms
+  </Card>
+</CardGroup>
+
+## Infrastructure as Code
+
+All infrastructure is defined in Terraform:
+
+```hcl iac/main.tf
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+  required_version = "1.14.0"
+}
+
+provider "aws" {
+  region = "us-east-1"
+}
+```
+
+<Warning>
+The main.tf file shown here is configured for LocalStack development. For production deployment, remove the LocalStack-specific endpoints and use standard AWS configuration.
+</Warning>
+
+## Technology Choices
+
+### Why Go for Document Service?
+- **Performance**: Fast startup times and low memory footprint
+- **Concurrency**: Excellent support for handling multiple uploads
+- **AWS SDK**: First-class SDK support for S3 operations
+- **Type Safety**: Compile-time type checking reduces runtime errors
+
+### Why Python for RAG Services?
+- **AI Ecosystem**: Rich ecosystem with LangChain, LangGraph, and ML libraries
+- **Rapid Development**: Quick iteration on AI/ML pipelines
+- **Community**: Large community around vector databases and LLMs
+- **Integration**: Easy integration with Gemini, OpenAI, and other AI providers
+
+### Why MongoDB Atlas for Vectors?
+- **Vector Search**: Native vector search capabilities
+- **Scalability**: Automatic sharding and cluster scaling
+- **Flexibility**: Document model fits unstructured embeddings
+- **Integration**: Excellent LangChain integration
+
+### Why Supabase for Auth?
+- **Developer Experience**: Simple API and dashboard
+- **Standards**: JWT-based authentication with JWKS support
+- **Features**: Built-in user management, social auth, and MFA
+- **Cost**: Generous free tier for development
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="API Reference" icon="book" href="/api/upload/single-file">
+    Explore detailed API endpoints and examples
+  </Card>
+  
+  <Card title="Deployment Guide" icon="rocket" href="/deployment/overview">
+    Deploy NimbusDrive to production
+  </Card>
+</CardGroup>

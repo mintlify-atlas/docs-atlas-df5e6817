@@ -1,0 +1,128 @@
+---
+title: 'Start Multipart Upload'
+api: 'POST /drive/v1/upload/files/start'
+description: 'Initialize a multipart upload session for large files'
+---
+
+## Overview
+
+This endpoint initiates a multipart upload session, which allows you to upload large files in smaller chunks. This is the first step in the multipart upload process.
+
+## Multipart Upload Flow
+
+1. **Start**: Call this endpoint to get an `upload_id`
+2. **Upload Chunks**: Upload file chunks using the [upload chunk endpoint](/api/upload/multipart-chunk)
+3. **Complete**: Finalize the upload with the [complete endpoint](/api/upload/multipart-complete)
+
+## Request
+
+### Headers
+
+<ParamField header="Content-Type" type="string" required>
+  Must be `application/json`
+</ParamField>
+
+### Body Parameters
+
+<ParamField body="filename" type="string" required>
+  The name of the file to upload
+</ParamField>
+
+## Response
+
+<ResponseField name="upload_id" type="string">
+  Unique identifier for this multipart upload session. Use this in subsequent chunk uploads and completion.
+</ResponseField>
+
+<ResponseField name="filename" type="string">
+  The filename as confirmed by the server
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Upload status, will be "started" for successful initialization
+</ResponseField>
+
+## Examples
+
+<CodeGroup>
+
+```bash curl
+curl -X POST 'https://api.nimbusdrive.com/drive/v1/upload/files/start' \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "filename": "large-video.mp4"
+  }'
+```
+
+```javascript JavaScript
+const response = await fetch('https://api.nimbusdrive.com/drive/v1/upload/files/start', {
+  method: 'POST',
+  headers: {
+    'Authorization': 'Bearer YOUR_API_KEY',
+    'Content-Type': 'application/json'
+  },
+  body: JSON.stringify({
+    filename: 'large-video.mp4'
+  })
+});
+
+const data = await response.json();
+console.log('Upload ID:', data.upload_id);
+```
+
+```python Python
+import requests
+
+url = 'https://api.nimbusdrive.com/drive/v1/upload/files/start'
+headers = {
+    'Authorization': 'Bearer YOUR_API_KEY',
+    'Content-Type': 'application/json'
+}
+data = {
+    'filename': 'large-video.mp4'
+}
+
+response = requests.post(url, headers=headers, json=data)
+upload_id = response.json()['upload_id']
+print(f'Upload ID: {upload_id}')
+```
+
+</CodeGroup>
+
+### Success Response
+
+```json 200 OK
+{
+  "upload_id": "abc123def456ghi789",
+  "filename": "large-video.mp4",
+  "status": "started"
+}
+```
+
+### Error Responses
+
+```json 400 Bad Request
+{
+  "error": "Failed to parse upload request",
+  "detail": "Error details"
+}
+```
+
+```json 500 Internal Server Error
+{
+  "error": "Failed to start multipart upload",
+  "detail": "Error details"
+}
+```
+
+## Notes
+
+- Save the `upload_id` from the response - you'll need it for uploading chunks and completing the upload
+- The multipart upload session remains active until completed or aborted
+- Each chunk can be up to 10MB in size
+- Files are stored with the path `files/{filename}`
+
+## Next Steps
+
+After starting the upload, proceed to [upload chunks](/api/upload/multipart-chunk) using the returned `upload_id`.

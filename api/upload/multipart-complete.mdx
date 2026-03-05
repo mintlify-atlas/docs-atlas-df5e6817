@@ -1,0 +1,210 @@
+---
+title: 'Complete Multipart Upload'
+api: 'PUT /drive/v1/upload/files/completed'
+description: 'Finalize a multipart upload and assemble all chunks into a single file'
+---
+
+## Overview
+
+This endpoint completes a multipart upload session by assembling all uploaded chunks into a single file. This is the final step in the multipart upload process.
+
+## Request
+
+### Headers
+
+<ParamField header="Content-Type" type="string" required>
+  Must be `application/json`
+</ParamField>
+
+### Body Parameters
+
+<ParamField body="filename" type="string" required>
+  The name of the file being uploaded (must match the filename from start and chunk requests)
+</ParamField>
+
+<ParamField body="upload_id" type="string" required>
+  The upload ID returned from the start multipart upload endpoint
+</ParamField>
+
+<ParamField body="parts" type="array" required>
+  Array of part information for all uploaded chunks. Each part contains:
+  
+  <ParamField body="etag" type="string" required>
+    The ETag returned by S3 for this part
+  </ParamField>
+  
+  <ParamField body="part_number" type="integer" required>
+    The part number (must match the chunk_number used during upload)
+  </ParamField>
+</ParamField>
+
+## Response
+
+<ResponseField name="message" type="string">
+  Success message confirming the upload was completed
+</ResponseField>
+
+## Examples
+
+<CodeGroup>
+
+```bash curl
+curl -X PUT 'https://api.nimbusdrive.com/drive/v1/upload/files/completed' \
+  -H 'Authorization: Bearer YOUR_API_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "filename": "large-video.mp4",
+    "upload_id": "abc123def456ghi789",
+    "parts": [
+      {
+        "etag": "\"3858f62230ac3c915f300c664312c11f\"",
+        "part_number": 1
+      },
+      {
+        "etag": "\"9c4e11f3f3c5b98e8f7c8e2c3c5b98e8\"",
+        "part_number": 2
+      },
+      {
+        "etag": "\"7f8e9c4e11f3f3c5b98e8f7c8e2c3c5b\"",
+        "part_number": 3
+      }
+    ]
+  }'
+```
+
+```javascript JavaScript
+// Assuming you've collected ETags during chunk upload
+const parts = [
+  { etag: '"3858f62230ac3c915f300c664312c11f"', part_number: 1 },
+  { etag: '"9c4e11f3f3c5b98e8f7c8e2c3c5b98e8"', part_number: 2 },
+  { etag: '"7f8e9c4e11f3f3c5b98e8f7c8e2c3c5b"', part_number: 3 }
+];
+
+const response = await fetch('https://api.nimbusdrive.com/drive/v1/upload/files/completed', {
+  method: 'PUT',
+  headers: {
+    'Authorization': 'Bearer YOUR_API_KEY',
+    'Content-Type': 'application/json'
+  },
+  body: JSON.stringify({
+    filename: 'large-video.mp4',
+    upload_id: uploadId,
+    parts: parts
+  })
+});
+
+const data = await response.json();
+console.log(data.message);
+```
+
+```python Python
+import requests
+
+url = 'https://api.nimbusdrive.com/drive/v1/upload/files/completed'
+headers = {
+    'Authorization': 'Bearer YOUR_API_KEY',
+    'Content-Type': 'application/json'
+}
+
+# ETags collected during chunk upload
+parts = [
+    {'etag': '"3858f62230ac3c915f300c664312c11f"', 'part_number': 1},
+    {'etag': '"9c4e11f3f3c5b98e8f7c8e2c3c5b98e8"', 'part_number': 2},
+    {'etag': '"7f8e9c4e11f3f3c5b98e8f7c8e2c3c5b"', 'part_number': 3}
+]
+
+data = {
+    'filename': 'large-video.mp4',
+    'upload_id': upload_id,
+    'parts': parts
+}
+
+response = requests.put(url, headers=headers, json=data)
+print(response.json()['message'])
+```
+
+</CodeGroup>
+
+### Success Response
+
+```json 200 OK
+{
+  "message": "Upload completed successfully"
+}
+```
+
+### Error Responses
+
+```json 400 Bad Request - Missing Required Fields
+{
+  "error": "FileName and UploadID are required"
+}
+```
+
+```json 400 Bad Request - Invalid Request
+{
+  "error": "Failed to parse upload complete request",
+  "detail": "Error details"
+}
+```
+
+```json 500 Internal Server Error
+{
+  "error": "Failed to complete multipart upload",
+  "detail": "Error details"
+}
+```
+
+## Notes
+
+- You must provide all parts with their corresponding ETags in the correct order
+- The `parts` array should include all chunks uploaded during the multipart upload session
+- Part numbers must match the chunk numbers used during upload
+- ETags are typically returned by the S3 service during chunk upload and must be captured
+- Once completed, the multipart upload session is finalized and cannot be modified
+- The assembled file will be available at `files/{filename}`
+
+## Complete Workflow Example
+
+```javascript Complete Multipart Upload Flow
+// Step 1: Start multipart upload
+const startResponse = await fetch('/drive/v1/upload/files/start', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ filename: 'video.mp4' })
+});
+const { upload_id } = await startResponse.json();
+
+// Step 2: Upload chunks and collect ETags
+const parts = [];
+for (let i = 0; i < chunks.length; i++) {
+  const formData = new FormData();
+  formData.append('filename', 'video.mp4');
+  formData.append('upload_id', upload_id);
+  formData.append('chunk_number', i + 1);
+  formData.append('chunk_data', chunks[i]);
+  
+  const chunkResponse = await fetch('/drive/v1/upload/files/multipart', {
+    method: 'PUT',
+    body: formData
+  });
+  
+  // Note: In production, you'd need to capture the ETag from S3 response headers
+  const etag = chunkResponse.headers.get('ETag');
+  parts.push({ etag, part_number: i + 1 });
+}
+
+// Step 3: Complete the upload
+const completeResponse = await fetch('/drive/v1/upload/files/completed', {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    filename: 'video.mp4',
+    upload_id: upload_id,
+    parts: parts
+  })
+});
+
+const result = await completeResponse.json();
+console.log(result.message); // "Upload completed successfully"
+```

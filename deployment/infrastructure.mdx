@@ -1,0 +1,384 @@
+---
+title: 'Infrastructure Setup'
+description: 'Deploy NimbusDrive infrastructure with Terraform on AWS'
+---
+
+This guide walks through deploying NimbusDrive's infrastructure using Terraform. The infrastructure is defined in the `iac/` directory and provisions all necessary AWS resources.
+
+## Terraform Configuration
+
+### Provider Setup
+
+The Terraform configuration uses AWS provider version ~> 6.0:
+
+```hcl iac/main.tf
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+  required_version = "1.14.0"
+}
+
+provider "aws" {
+  region = "us-east-1"
+}
+```
+
+<Note>
+  For production, remove the LocalStack endpoint configurations present in the development setup.
+</Note>
+
+## Infrastructure Components
+
+### S3 Buckets
+
+Two S3 buckets are created for file storage:
+
+```hcl iac/s3.tf
+module "s3_bucket_files" {
+  source = "terraform-aws-modules/s3-bucket/aws"
+
+  bucket = "nimbus-drive"
+
+  control_object_ownership = true
+  object_ownership         = "ObjectWriter"
+
+  versioning = {
+    enabled = true
+  }
+}
+
+module "s3_bucket_thumbnails" {
+  source = "terraform-aws-modules/s3-bucket/aws"
+
+  bucket = "nimbus-thumbnails-drive"
+
+  control_object_ownership = true
+  object_ownership         = "ObjectWriter"
+
+  versioning = {
+    enabled = true
+  }
+}
+```
+
+<Accordion title="Bucket Configuration Details">
+  - **Versioning**: Enabled for both buckets to maintain file history
+  - **Object Ownership**: ObjectWriter model for simplified ACL management
+  - **Bucket Names**: Must be globally unique across AWS
+</Accordion>
+
+### Lambda Authorizer
+
+The Lambda authorizer validates Supabase JWT tokens:
+
+```hcl iac/lambda.tf
+module "lambda_authorizer_function" {
+  source  = "terraform-aws-modules/lambda/aws"
+  version = "8.1.2"
+  
+  function_name = "authorizer-${random_string.random.result}"
+  description   = "Supabase JWT authorizer for API Gateway"
+  handler       = "supabase_authorizer.handler"
+  runtime       = "python3.13"
+
+  source_path = "../apigateway/authorizer"
+
+  create_lambda_function_url = false
+
+  environment_variables = {
+    SECRETS_NAME = aws_secretsmanager_secret.supabase.name
+  }
+}
+```
+
+<Steps>
+  <Step title="Function Configuration">
+    The Lambda function uses Python 3.13 runtime and reads Supabase credentials from AWS Secrets Manager.
+  </Step>
+  
+  <Step title="IAM Permissions">
+    The function requires permissions to read from Secrets Manager:
+    ```hcl iac/iam.tf
+    resource "aws_iam_policy" "authorizer_secrets" {
+      name = "nimbus-authorizer-secrets"
+
+      policy = jsonencode({
+        Version = "2012-10-17"
+        Statement = [{
+          Effect   = "Allow"
+          Action   = "secretsmanager:GetSecretValue"
+          Resource = "${aws_secretsmanager_secret.supabase.arn}*"
+        }]
+      })
+    }
+    ```
+  </Step>
+  
+  <Step title="Attach Policy">
+    Attach the Secrets Manager policy to the Lambda execution role:
+    ```hcl
+    resource "aws_iam_role_policy_attachment" "authorizer_secrets_attach" {
+      role       = aws_iam_role.lambda_authorizer_role.name
+      policy_arn = aws_iam_policy.authorizer_secrets.arn
+    }
+    ```
+  </Step>
+</Steps>
+
+### API Gateway
+
+Create a REST API with Lambda authorizer:
+
+```hcl iac/apigateway.tf
+resource "aws_api_gateway_rest_api" "apigateway" {
+  name        = "NimbusApiGateway"
+  description = "API Gateway for Nimbus application"
+}
+
+resource "aws_api_gateway_authorizer" "lambda_auth" {
+  name                             = "SupabaseAuthorizer"
+  rest_api_id                      = aws_api_gateway_rest_api.apigateway.id
+  authorizer_uri                   = module.lambda_authorizer_function.lambda_function_invoke_arn
+  type                             = "TOKEN"
+  identity_source                  = "method.request.header.Authorization"
+  authorizer_result_ttl_in_seconds = 120
+  authorizer_credentials           = aws_iam_role.invocation_role.arn
+}
+
+resource "aws_lambda_permission" "allow_apigateway_invoke_authorizer" {
+  statement_id  = "AllowAPIGatewayInvokeAuthorizer"
+  action        = "lambda:InvokeFunction"
+  function_name = module.lambda_authorizer_function.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.apigateway.execution_arn}/*"
+}
+```
+
+<Accordion title="API Gateway Configuration">
+  - **Type**: REST API
+  - **Authorizer Type**: TOKEN (validates Authorization header)
+  - **TTL**: 120 seconds for cached authorization results
+  - **Identity Source**: method.request.header.Authorization
+</Accordion>
+
+### Secrets Manager
+
+Store Supabase credentials securely:
+
+```hcl iac/secrets.tf
+resource "aws_secretsmanager_secret" "supabase" {
+  name        = "nimbus/supabase"
+  description = "Supabase secrets for API Gateway authorizer"
+}
+
+resource "aws_secretsmanager_secret_version" "supabase" {
+  secret_id = aws_secretsmanager_secret.supabase.id
+
+  secret_string = jsonencode({
+    SUPABASE_URL        = var.supabase_url
+    SUPABASE_ANON_KEY   = var.supabase_anon_key
+    SUPABASE_JWT_SECRET = var.supabase_jwt_secret
+  })
+}
+```
+
+### IAM Roles
+
+Create IAM roles for API Gateway to invoke the Lambda authorizer:
+
+```hcl iac/iam.tf
+data "aws_iam_policy_document" "invocation_assume_role" {
+  statement {
+    effect = "Allow"
+
+    principals {
+      type        = "Service"
+      identifiers = ["apigateway.amazonaws.com"]
+    }
+
+    actions = ["sts:AssumeRole"]
+  }
+}
+
+resource "aws_iam_role" "invocation_role" {
+  name               = "api_gateway_auth_invocation"
+  path               = "/"
+  assume_role_policy = data.aws_iam_policy_document.invocation_assume_role.json
+}
+
+data "aws_iam_policy_document" "invocation_policy" {
+  statement {
+    effect    = "Allow"
+    actions   = ["lambda:InvokeFunction"]
+    resources = [module.lambda_authorizer_function.lambda_function_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "invocation_policy" {
+  name   = "default"
+  role   = aws_iam_role.invocation_role.id
+  policy = data.aws_iam_policy_document.invocation_policy.json
+}
+```
+
+## Deployment Steps
+
+<Steps>
+  <Step title="Configure Variables">
+    Create a `terraform.tfvars` file in the `iac/` directory:
+    ```hcl terraform.tfvars
+    supabase_url        = "https://your-project.supabase.co"
+    supabase_anon_key   = "your-anon-key"
+    supabase_jwt_secret = "your-jwt-secret"
+    ```
+    
+    <Warning>
+      Keep this file secure and never commit it to version control. Add it to `.gitignore`.
+    </Warning>
+  </Step>
+  
+  <Step title="Initialize Terraform">
+    Initialize the Terraform working directory:
+    ```bash
+    cd iac/
+    terraform init
+    ```
+    
+    This downloads the required provider plugins and modules.
+  </Step>
+  
+  <Step title="Plan Deployment">
+    Review the planned changes:
+    ```bash
+    terraform plan
+    ```
+    
+    Verify that Terraform will create:
+    - 2 S3 buckets
+    - 1 Lambda function
+    - 1 API Gateway REST API
+    - 1 API Gateway authorizer
+    - IAM roles and policies
+    - Secrets Manager secret
+  </Step>
+  
+  <Step title="Apply Configuration">
+    Deploy the infrastructure:
+    ```bash
+    terraform apply
+    ```
+    
+    Review the changes and type `yes` to confirm.
+  </Step>
+  
+  <Step title="Verify Resources">
+    After deployment completes, verify resources in AWS Console:
+    - Check S3 buckets are created
+    - Verify Lambda function is deployed
+    - Confirm API Gateway is configured
+    - Ensure secrets are stored in Secrets Manager
+  </Step>
+</Steps>
+
+## MongoDB Atlas Setup
+
+While not managed by Terraform, you need to configure MongoDB Atlas:
+
+<Steps>
+  <Step title="Create Cluster">
+    1. Log in to [MongoDB Atlas](https://cloud.mongodb.com/)
+    2. Create a new cluster (M0 Free Tier or higher)
+    3. Choose AWS as the cloud provider
+    4. Select `us-east-1` region for optimal latency
+  </Step>
+  
+  <Step title="Configure Network Access">
+    Add IP addresses that can access the cluster:
+    - For development: Your IP address
+    - For production: AWS Lambda/ECS IP ranges or use VPC peering
+  </Step>
+  
+  <Step title="Create Database User">
+    Create a database user with read/write permissions:
+    - Username: `nimbus-app`
+    - Password: Generate a secure password
+    - Database: `admin`
+  </Step>
+  
+  <Step title="Create Vector Search Index">
+    For RAG functionality, create a vector search index:
+    ```json
+    {
+      "mappings": {
+        "dynamic": true,
+        "fields": {
+          "embedding": {
+            "type": "knnVector",
+            "dimensions": 3072,
+            "similarity": "cosine"
+          }
+        }
+      }
+    }
+    ```
+  </Step>
+  
+  <Step title="Get Connection String">
+    Copy your connection string:
+    ```
+    mongodb+srv://nimbus-app:<password>@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority
+    ```
+  </Step>
+</Steps>
+
+## Resource Outputs
+
+After deployment, you'll need these resource identifiers:
+
+<CodeGroup>
+```bash S3 Buckets
+# Main files bucket
+nimbus-drive
+
+# Thumbnails bucket
+nimbus-thumbnails-drive
+```
+
+```bash Lambda Function
+# Function name (with random suffix)
+authorizer-<random-string>
+
+# Function ARN
+arn:aws:lambda:us-east-1:<account-id>:function:authorizer-<random-string>
+```
+
+```bash API Gateway
+# REST API ID
+<api-id>
+
+# Execution ARN
+arn:aws:execute-api:us-east-1:<account-id>:<api-id>
+```
+</CodeGroup>
+
+## Cleanup
+
+To destroy all infrastructure:
+
+```bash
+terraform destroy
+```
+
+<Warning>
+  This will delete all resources including S3 buckets and their contents. Ensure you have backups before destroying.
+</Warning>
+
+## Next Steps
+
+<Card title="Configuration" icon="gear" href="/deployment/configuration">
+  Configure environment variables for each service
+</Card>

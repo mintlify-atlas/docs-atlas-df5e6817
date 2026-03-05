@@ -1,0 +1,202 @@
+---
+title: "Analyze Document"
+api: "POST /documents/{doc_id}"
+description: "Query a document using natural language questions and receive AI-generated answers based on relevant document content"
+---
+
+## Overview
+
+The Analyze Document endpoint enables intelligent question-answering over your uploaded documents. It uses a Retrieval-Augmented Generation (RAG) approach to:
+
+1. **Vector Similarity Search**: Finds the most relevant document chunks using MongoDB Atlas Vector Search
+2. **Context Retrieval**: Retrieves the top k=5 most similar chunks with a minimum score threshold of 0.6
+3. **AI Generation**: Uses Google Gemini (via LangChain) to generate accurate answers based on the retrieved context
+
+<Note>
+The endpoint filters results to only search within the specified document ID, ensuring answers are derived exclusively from that document.
+</Note>
+
+## Path Parameters
+
+<ParamField path="doc_id" type="string" required>
+  The unique identifier of the document to query. This ensures the search is scoped to a specific document.
+</ParamField>
+
+## Request Body
+
+<ParamField body="question" type="string" required>
+  The natural language question to ask about the document. The AI will attempt to answer based on the document's content.
+</ParamField>
+
+<ParamField body="session" type="string" required>
+  A session identifier for tracking related queries. Used for maintaining conversation context or analytics.
+</ParamField>
+
+## Vector Search Configuration
+
+The endpoint uses the following search parameters for optimal retrieval:
+
+- **Search Type**: `similarity_score_threshold`
+- **k**: 5 (retrieves top 5 most relevant chunks)
+- **score_threshold**: 0.6 (minimum similarity score for relevance)
+- **Filter**: `{"doc_id": doc_id}` (restricts search to specified document)
+
+## RAG Process
+
+The endpoint implements a sophisticated RAG pipeline:
+
+### 1. Vector Similarity Search
+
+Uses MongoDB Atlas Vector Search with LangChain integration to find the most semantically similar document chunks to your question.
+
+### 2. Context Assembly
+
+Combines the retrieved chunks into a unified context that provides comprehensive information for answer generation.
+
+### 3. Prompt Template
+
+The system uses the following prompt template to generate accurate answers:
+
+```
+Use the following context to answer the question:
+
+{context}
+
+Question: {question}
+Answer the question as accurately as possible. If the answer is not contained within the context, respond with "I don't know."
+Provide a concise and clear answer.
+add the page number at the end of the answer in this format (page number: X).
+```
+
+### 4. AI Generation with Google Gemini
+
+The context and question are sent to Google Gemini via LangChain's ChatGoogleGenerativeAI model, which generates a natural language answer.
+
+<Note>
+If the answer cannot be found in the document context, the AI will respond with "I don't know" rather than hallucinating information.
+</Note>
+
+## Response Fields
+
+<ResponseField name="answer" type="string">
+  The AI-generated answer to your question, based on the document content. Includes page number reference when available.
+</ResponseField>
+
+## Examples
+
+<CodeGroup>
+
+```bash curl
+curl -X POST https://api.nimbusdrive.com/documents/doc_abc123xyz \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -d '{
+    "question": "What are the key findings from the financial analysis?",
+    "session": "session_456"
+  }'
+```
+
+```python Python
+import requests
+
+url = "https://api.nimbusdrive.com/documents/doc_abc123xyz"
+headers = {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer YOUR_API_KEY"
+}
+payload = {
+    "question": "What are the key findings from the financial analysis?",
+    "session": "session_456"
+}
+
+response = requests.post(url, json=payload, headers=headers)
+print(response.json())
+```
+
+```javascript JavaScript
+fetch('https://api.nimbusdrive.com/documents/doc_abc123xyz', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'Authorization': 'Bearer YOUR_API_KEY'
+  },
+  body: JSON.stringify({
+    question: 'What are the key findings from the financial analysis?',
+    session: 'session_456'
+  })
+})
+.then(response => response.json())
+.then(data => console.log(data));
+```
+
+</CodeGroup>
+
+### Request Example
+
+```json
+{
+  "question": "What are the key findings from the financial analysis?",
+  "session": "session_456"
+}
+```
+
+### Response Example
+
+```json
+{
+  "answer": "The key findings from the financial analysis indicate a 23% increase in revenue year-over-year, with operating margins improving from 12% to 15.5%. The report highlights strong performance in the cloud services division and recommends continued investment in digital infrastructure. (page number: 7)"
+}
+```
+
+### Example: Question Not Found in Context
+
+```json Request
+{
+  "question": "What is the company's policy on remote work?",
+  "session": "session_789"
+}
+```
+
+```json Response
+{
+  "answer": "I don't know."
+}
+```
+
+## How It Works
+
+<Tabs>
+  <Tab title="Step 1: Query">
+    You submit a natural language question about a specific document using its `doc_id`.
+  </Tab>
+  
+  <Tab title="Step 2: Vector Search">
+    The system converts your question into a vector embedding and searches MongoDB Atlas Vector Search for the 5 most similar document chunks with a similarity score above 0.6.
+  </Tab>
+  
+  <Tab title="Step 3: Retrieval">
+    Relevant document chunks are retrieved and filtered to only include content from the specified document.
+  </Tab>
+  
+  <Tab title="Step 4: Generation">
+    The retrieved chunks are combined into context and sent to Google Gemini along with your question. The AI generates an accurate, concise answer with page number references.
+  </Tab>
+</Tabs>
+
+## Best Practices
+
+- **Be Specific**: Ask focused questions for more accurate answers
+- **Document Scope**: Ensure the document contains information relevant to your question
+- **Session Tracking**: Use consistent session IDs to track related queries
+- **Page References**: The answer includes page numbers to help you locate the source information
+- **Handling Unknowns**: If the AI responds "I don't know," try rephrasing your question or verify the information exists in the document
+
+## Technical Details
+
+**Vector Search Engine**: MongoDB Atlas Vector Search  
+**AI Framework**: LangChain  
+**LLM Model**: Google Gemini (ChatGoogleGenerativeAI)  
+**Retrieval Strategy**: Similarity score threshold  
+**Top K Results**: 5  
+**Minimum Score**: 0.6  
+**Context Assembly**: Sequential concatenation of page content

@@ -1,0 +1,466 @@
+---
+title: API Gateway
+description: AWS API Gateway configuration with Lambda authorizer for Supabase authentication
+---
+
+The API Gateway serves as the central entry point for all NimbusDrive services, providing authentication, routing, and request/response transformation.
+
+## Architecture
+
+The API Gateway is provisioned using Terraform and includes:
+
+- **REST API Gateway**: Main API endpoint
+- **Lambda Authorizer**: Supabase JWT validation
+- **Route Integration**: Connects to backend services
+- **IAM Roles**: Secure service-to-service communication
+
+```
+apigateway/
+├── authorizer/
+│   ├── supabase_authorizer.py  # Lambda authorizer function
+│   └── settings.py             # Configuration
+└── iac/
+    └── apigateway.tf           # Terraform configuration
+```
+
+## Terraform Configuration
+
+The API Gateway infrastructure is defined in Terraform:
+
+```hcl apigateway.tf
+# API Gateway REST API
+resource "aws_api_gateway_rest_api" "apigateway" {
+  name        = "NimbusApiGateway"
+  description = "API Gateway for Nimbus application"
+}
+
+# Authorizer with Lambda Validate
+resource "aws_api_gateway_authorizer" "lambda_auth" {
+  name                             = "SupabaseAuthorizer"
+  rest_api_id                      = aws_api_gateway_rest_api.apigateway.id
+  authorizer_uri                   = module.lambda_authorizer_function.lambda_function_invoke_arn
+  type                             = "TOKEN"
+  identity_source                  = "method.request.header.Authorization"
+  authorizer_result_ttl_in_seconds = 120
+  authorizer_credentials           = aws_iam_role.invocation_role.arn
+}
+
+# Allow API Gateway to invoke the Authorizer
+resource "aws_lambda_permission" "allow_apigateway_invoke_authorizer" {
+  statement_id  = "AllowAPIGatewayInvokeAuthorizer"
+  action        = "lambda:InvokeFunction"
+  function_name = module.lambda_authorizer_function.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.apigateway.execution_arn}/*"
+}
+```
+
+### API Gateway Configuration
+
+| Property | Value | Description |
+|----------|-------|-------------|
+| `name` | `NimbusApiGateway` | API Gateway name |
+| `type` | REST API | API Gateway type |
+| `authorizer_type` | `TOKEN` | Uses Authorization header |
+| `identity_source` | `method.request.header.Authorization` | JWT location |
+| `ttl` | 120 seconds | Cache authorization results |
+
+## Lambda Authorizer
+
+The Lambda authorizer validates Supabase JWT tokens and generates IAM policies:
+
+```python supabase_authorizer.py
+import os
+import json
+import jwt
+import requests
+from typing import Any, Optional
+from settings import settings
+
+SUPABASE_URL = settings.SUPABASE_URL
+SUPABASE_ANON_KEY = settings.SUPABASE_ANON_KEY
+SUPABASE_JWT_SECRET = settings.SUPABASE_JWT_SECRET
+
+def handler(event: dict[str, Any], context):
+    token = event.get("authorizationToken")
+    if not token:
+        return generate_policy(event=event, reason="Token is missing")
+
+    if token.startswith("Bearer "):
+        token = token.replace("Bearer ", "")
+
+    payload = None
+
+    try:
+        # Try HS256 validation first
+        payload = verify_token(token, algorithms=["HS256"])
+    except (jwt.InvalidAudienceError, jwt.InvalidSignatureError) as e:
+        try:
+            # Fall back to RS256 with JWKS
+            payload = _verify_rs256_token(token)
+        except Exception as e:
+            return generate_policy(event=event, reason=f"Invalid token: {e}")
+
+    user_id = payload.get("sub")
+    if not user_id:
+        return generate_policy(
+            event=event,
+            reason="Token does not contain user_id (sub)"
+        )
+
+    return generate_policy(event, user_id=user_id)
+```
+
+### Token Validation
+
+The authorizer supports two JWT validation methods:
+
+<Tabs>
+  <Tab title="HS256 (Symmetric)">
+    For tokens signed with a shared secret:
+
+    ```python
+    def verify_token(
+        token: str,
+        algorithms: list[str],
+        audience: str = "authenticated",
+        options: dict[str, Any] = None,
+        public_key: Any = None
+    ) -> dict[str, Any]:
+        key = public_key if public_key is not None else SUPABASE_JWT_SECRET
+
+        if key is None:
+            raise ValueError("Missing key for JWT verification")
+
+        return jwt.decode(
+            token,
+            key,
+            algorithms=algorithms,
+            audience=audience,
+            options=options,
+        )
+    ```
+  </Tab>
+  <Tab title="RS256 (Asymmetric)">
+    For tokens signed with RSA keys, validated using JWKS:
+
+    ```python
+    def _verify_rs256_token(token: str) -> dict[str, any]:
+        """Validates an RS256 token using Supabase's public JWKS keys"""
+        jwks_url = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
+        headers = {"apikey": SUPABASE_ANON_KEY}
+
+        res = requests.get(jwks_url, headers=headers)
+        res.raise_for_status()
+        jwks = res.json()
+
+        unverified_header = jwt.get_unverified_header(token)
+        kid = unverified_header.get("kid")
+
+        key = next((k for k in jwks["keys"] if k["kid"] == kid), None)
+        if not key:
+            raise Exception(f"No public key found with kid '{kid}'")
+
+        public_key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key))
+
+        return verify_token(
+            token,
+            public_key=public_key,
+            algorithms=["RS256"],
+            options={"verify_exp": True}
+        )
+    ```
+  </Tab>
+</Tabs>
+
+### Policy Generation
+
+The authorizer generates IAM policies based on token validation:
+
+```python
+def generate_policy(
+    event: dict[str, Any],
+    reason: str | None = None,
+    user_id: str | None = None
+) -> dict[str, Any]:
+    if user_id:
+        context = {"user": user_id}
+        principalId = user_id
+        effect = "Allow"
+        resource = event["methodArn"]
+    else:
+        context = {"error": reason}
+        principalId = "unauthorized"
+        effect = "Deny"
+        resource = event.get("methodArn", "*")
+
+    return {
+        "principalId": principalId,
+        "policyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Action": "execute-api:Invoke",
+                    "Effect": effect,
+                    "Resource": resource
+                }
+            ],
+        },
+        "context": context,
+    }
+```
+
+### Authorization Flow
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API Gateway
+    participant Lambda Authorizer
+    participant Supabase
+    participant Backend Service
+
+    Client->>API Gateway: Request with JWT
+    API Gateway->>Lambda Authorizer: Validate token
+    Lambda Authorizer->>Lambda Authorizer: Try HS256
+    alt HS256 Success
+        Lambda Authorizer->>Lambda Authorizer: Extract user_id
+    else HS256 Fails
+        Lambda Authorizer->>Supabase: Fetch JWKS
+        Supabase->>Lambda Authorizer: Return public keys
+        Lambda Authorizer->>Lambda Authorizer: Validate RS256
+    end
+    Lambda Authorizer->>API Gateway: Return IAM policy
+    alt Authorized
+        API Gateway->>Backend Service: Forward request + user context
+        Backend Service->>API Gateway: Response
+        API Gateway->>Client: Response
+    else Unauthorized
+        API Gateway->>Client: 403 Forbidden
+    end
+```
+
+## Request Flow
+
+1. **Client sends request** with `Authorization: Bearer <token>` header
+2. **API Gateway** invokes Lambda authorizer
+3. **Authorizer validates** JWT using HS256 or RS256
+4. **Authorizer generates** Allow or Deny IAM policy
+5. **API Gateway caches** policy for 120 seconds (TTL)
+6. **Request is forwarded** to backend service with user context
+
+## Authorization Context
+
+Successful authorization adds user context to downstream requests:
+
+```json
+{
+  "requestContext": {
+    "authorizer": {
+      "user": "550e8400-e29b-41d4-a716-446655440000"
+    }
+  }
+}
+```
+
+Backend services can access the user ID via `event.requestContext.authorizer.user`.
+
+## Caching
+
+The authorizer result is cached for 120 seconds:
+
+```hcl
+authorizer_result_ttl_in_seconds = 120
+```
+
+<Note>
+Caching improves performance by reducing Lambda invocations. The cache key is the Authorization token.
+</Note>
+
+## Environment Variables
+
+The Lambda authorizer requires these environment variables:
+
+| Variable | Description | Example |
+|----------|-------------|----------|
+| `SUPABASE_URL` | Supabase project URL | `https://xxx.supabase.co` |
+| `SUPABASE_ANON_KEY` | Supabase anonymous key | `eyJhbGc...` |
+| `SUPABASE_JWT_SECRET` | JWT signing secret | `your-jwt-secret` |
+
+### Configuration Management
+
+```python settings.py
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    SUPABASE_URL: str
+    SUPABASE_ANON_KEY: str
+    SUPABASE_JWT_SECRET: str
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+```
+
+## IAM Permissions
+
+The API Gateway needs permission to invoke the authorizer Lambda:
+
+```hcl
+resource "aws_lambda_permission" "allow_apigateway_invoke_authorizer" {
+  statement_id  = "AllowAPIGatewayInvokeAuthorizer"
+  action        = "lambda:InvokeFunction"
+  function_name = module.lambda_authorizer_function.lambda_function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.apigateway.execution_arn}/*"
+}
+```
+
+## Route Configuration
+
+Routes are configured to use the authorizer:
+
+```hcl
+resource "aws_api_gateway_method" "example" {
+  rest_api_id   = aws_api_gateway_rest_api.apigateway.id
+  resource_id   = aws_api_gateway_resource.example.id
+  http_method   = "POST"
+  authorization = "CUSTOM"
+  authorizer_id = aws_api_gateway_authorizer.lambda_auth.id
+}
+```
+
+## Error Handling
+
+The authorizer returns different responses for various error scenarios:
+
+<CodeGroup>
+
+```json Missing Token
+{
+  "principalId": "unauthorized",
+  "policyDocument": {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Action": "execute-api:Invoke",
+      "Effect": "Deny",
+      "Resource": "*"
+    }]
+  },
+  "context": {
+    "error": "Token is missing"
+  }
+}
+```
+
+```json Invalid Token
+{
+  "principalId": "unauthorized",
+  "policyDocument": {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Action": "execute-api:Invoke",
+      "Effect": "Deny",
+      "Resource": "*"
+    }]
+  },
+  "context": {
+    "error": "Invalid token: Signature verification failed"
+  }
+}
+```
+
+```json Valid Token
+{
+  "principalId": "550e8400-e29b-41d4-a716-446655440000",
+  "policyDocument": {
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Action": "execute-api:Invoke",
+      "Effect": "Allow",
+      "Resource": "arn:aws:execute-api:..."
+    }]
+  },
+  "context": {
+    "user": "550e8400-e29b-41d4-a716-446655440000"
+  }
+}
+```
+
+</CodeGroup>
+
+## Deployment
+
+### Deploy Infrastructure
+
+```bash
+cd iac
+terraform init
+terraform plan
+terraform apply
+```
+
+### Deploy Authorizer
+
+```bash
+cd apigateway/authorizer
+pip install -r requirements.txt -t .
+zip -r authorizer.zip .
+aws lambda update-function-code \
+  --function-name nimbus-authorizer \
+  --zip-file fileb://authorizer.zip
+```
+
+## Security Best Practices
+
+- **JWT Validation**: Always validates token signature and expiration
+- **HTTPS Only**: API Gateway enforces HTTPS
+- **Least Privilege**: IAM policies grant minimal necessary permissions
+- **Secret Management**: Secrets stored in AWS Secrets Manager or environment variables
+- **Token Caching**: Reduces attack surface by limiting validation requests
+
+## Monitoring
+
+API Gateway provides CloudWatch metrics:
+
+- `4XXError`: Client errors (including 401/403)
+- `5XXError`: Server errors
+- `Latency`: Request latency
+- `Count`: Total requests
+
+Lambda authorizer metrics:
+
+- `Invocations`: Number of authorizer invocations
+- `Errors`: Authorization failures
+- `Duration`: Validation time
+
+## Testing
+
+<CodeGroup>
+
+```bash Valid Token
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." \
+  -H "Content-Type: application/json" \
+  -d '{"filename": "test.pdf", "content": "..."}'
+```
+
+```bash Missing Token
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files \
+  -H "Content-Type: application/json" \
+  -d '{"filename": "test.pdf", "content": "..."}'
+
+# Response: 401 Unauthorized
+```
+
+```bash Invalid Token
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files \
+  -H "Authorization: Bearer invalid.token.here" \
+  -H "Content-Type: application/json" \
+  -d '{"filename": "test.pdf", "content": "..."}'
+
+# Response: 403 Forbidden
+```
+
+</CodeGroup>

@@ -1,0 +1,345 @@
+---
+title: 'AI-Powered Document Search'
+description: 'RAG-based semantic search using vector embeddings, Google Gemini, and MongoDB Atlas'
+icon: 'brain-circuit'
+---
+
+## Overview
+
+NimbusDrive provides intelligent document search powered by Retrieval Augmented Generation (RAG). Search your documents using natural language queries and get accurate, context-aware answers with page references.
+
+## How It Works
+
+### Architecture
+
+```mermaid
+graph LR
+    A[Document Upload] --> B[Text Extraction]
+    B --> C[Text Chunking]
+    C --> D[Vector Embeddings]
+    D --> E[MongoDB Atlas]
+    F[User Query] --> G[Vector Search]
+    E --> G
+    G --> H[Google Gemini]
+    H --> I[AI Response]
+```
+
+1. **Document Processing**: Documents are split into chunks (520 characters with 100 character overlap)
+2. **Vectorization**: Each chunk is converted to embeddings using Google Gemini
+3. **Storage**: Vector embeddings stored in MongoDB Atlas with vector search index
+4. **Search**: User queries are vectorized and matched against document chunks
+5. **Generation**: Relevant chunks are sent to Google Gemini for answer generation
+
+## Query Endpoint
+
+### Search Documents
+
+```
+POST /documents/{doc_id}
+```
+
+Search a specific document using natural language questions.
+
+<ParamField path="doc_id" type="string" required>
+  The unique identifier of the document to search
+</ParamField>
+
+<ParamField body="question" type="string" required>
+  The natural language question to ask about the document
+</ParamField>
+
+### Example Request
+
+```bash
+curl -X POST https://api.nimbusdrive.com/documents/doc_12345 \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "question": "What are the key findings in section 3?"
+  }'
+```
+
+### Example Response
+
+```json
+{
+  "answer": "The key findings in section 3 include improved performance metrics and cost reduction strategies. The analysis shows a 25% increase in efficiency and 15% reduction in operational costs. (page number: 12)"
+}
+```
+
+## Implementation Details
+
+### Vector Database Setup
+
+NimbusDrive uses MongoDB Atlas with vector search capabilities:
+
+```python vector.py
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_mongodb import MongoDBAtlasVectorSearch
+from pymongo import MongoClient
+
+@contextmanager
+def get_vector_db() -> Generator[MongoDBAtlasVectorSearch, None, None]:
+    client = MongoClient(settings.mongo_uri)
+    db = client[settings.mongo_db]
+    collection = db[settings.mongo_collection]
+
+    embedding = GoogleGenerativeAIEmbeddings(
+        model="models/gemini-embedding-001")
+
+    vector_store = MongoDBAtlasVectorSearch(
+        collection=collection,
+        embedding=embedding,
+        index_name=settings.mongo_vector_index,
+        relevance_score_fn="cosine",
+    )
+
+    try:
+        yield vector_store
+    finally:
+        vector_store.close()
+```
+
+### Query Processing
+
+The RAG query endpoint processes questions using semantic search and LLM generation:
+
+```python main.py
+@app.post("/documents/{doc_id}")
+async def analyze_document(
+    doc_id: Annotated[Path, str], 
+    query: Annotated[QueryDocument, Body],
+    db: Annotated[MongoDBAtlasVectorSearch, Depends(get_vector_db)]
+):
+    chat = ChatGoogleGenerativeAI()
+
+    # Retrieve relevant document chunks
+    retriever = db.as_retriever(
+        search_type="similarity_score_threshold",
+        search_kwargs={"k": 5, "score_threshold": 0.6},
+        filter={"doc_id": doc_id}
+    )
+    relevant_docs = retriever.invoke(query.question)
+
+    # Prepare context from relevant chunks
+    context = "\n\n".join([doc.page_content for doc in relevant_docs])
+
+    # Generate answer using Gemini
+    prompt = """
+    Use the following context to answer the question:
+
+    {context}
+
+    Question: {question}
+    Answer the question as accurately as possible. 
+    If the answer is not contained within the context, respond with "I don't know."
+    Provide a concise and clear answer.
+    add the page number at the end of the answer in this format (page number: X).
+    """
+
+    chat_prompt_template = ChatPromptTemplate.from_template(prompt)
+    response = chat.invoke(chat_prompt_template.format_messages(
+        context=context, question=query.question))
+
+    return {
+        "answer": response.content
+    }
+```
+
+## Document Vectorization
+
+### Processing Pipeline
+
+When documents are uploaded, they're automatically processed for search:
+
+```python handler.py
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai.embeddings import GoogleGenerativeAIEmbeddings
+from langchain_mongodb import MongoDBAtlasVectorSearch
+
+embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+
+vector_store = MongoDBAtlasVectorSearch(
+    collection=collection,
+    embedding=embeddings,
+    index_name=atlas_vector_search_index,
+    relevance_score_fn="cosine",
+)
+vector_store.create_vector_search_index(dimensions=3072)
+
+def handler(event, context):
+    # Load document from S3
+    s3loader = S3FileLoader(bucket="", key="", region_name="", endpoint_url="")
+    doc_loaded = load_doc(s3loader, {})
+
+    # Split into chunks
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=520, 
+        chunk_overlap=100
+    )
+    docs = splitter.split_documents(doc_loaded)
+
+    # Store vectors
+    vector_store.add_documents(docs)
+
+    return {"status": 200, "body": ""}
+```
+
+### Chunking Strategy
+
+<Note>
+  Documents are split into **520-character chunks** with a **100-character overlap** to maintain context across chunk boundaries.
+</Note>
+
+## Search Configuration
+
+### Retrieval Parameters
+
+<ParamField query="k" type="int" default={5}>
+  Number of most relevant chunks to retrieve
+</ParamField>
+
+<ParamField query="score_threshold" type="float" default={0.6}>
+  Minimum similarity score (0-1) for chunk relevance
+</ParamField>
+
+<ParamField query="search_type" type="string" default="similarity_score_threshold">
+  Vector search algorithm type
+</ParamField>
+
+### Similarity Scoring
+
+- **Algorithm**: Cosine similarity
+- **Threshold**: 0.6 (60% similarity minimum)
+- **Top K**: 5 most relevant chunks
+- **Embedding Model**: Google Gemini Embedding 001
+- **Vector Dimensions**: 3072
+
+## Google Gemini Integration
+
+### Embedding Model
+
+```python
+GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+```
+
+- **Model**: `gemini-embedding-001`
+- **Dimensions**: 3072-dimensional vectors
+- **Use Case**: Semantic document understanding
+
+### Chat Model
+
+```python
+ChatGoogleGenerativeAI()
+```
+
+- **Purpose**: Answer generation from retrieved context
+- **Features**: Context-aware responses with page citations
+
+## MongoDB Atlas Configuration
+
+### Vector Search Index
+
+<Tabs>
+  <Tab title="Index Configuration">
+    
+```python
+vector_store = MongoDBAtlasVectorSearch(
+    collection=collection,
+    embedding=embeddings,
+    index_name=atlas_vector_search_index,
+    relevance_score_fn="cosine",
+)
+vector_store.create_vector_search_index(dimensions=3072)
+```
+
+  </Tab>
+  <Tab title="Environment Variables">
+    
+```bash
+MONGODB_URI=mongodb+srv://...
+MONGODB_DB=nimbusdrive
+MONGODB_COLLECTION=documents
+MONGODB_VECTOR_INDEX=vector_index
+```
+
+  </Tab>
+</Tabs>
+
+### Collection Structure
+
+Each document chunk is stored with:
+
+- **Content**: Text content of the chunk
+- **Embedding**: 3072-dimensional vector
+- **Metadata**: Document ID, page number, source information
+- **doc_id**: Filter field for document-specific queries
+
+## Response Format
+
+### Answer Structure
+
+AI-generated answers include:
+
+1. **Direct Answer**: Clear, concise response to the question
+2. **Context**: Information extracted from relevant document chunks
+3. **Page Reference**: Citation in format `(page number: X)`
+4. **Uncertainty Handling**: Returns "I don't know" when answer not found in context
+
+<Warning>
+  The AI only uses information from the document context. It will not hallucinate or use external knowledge if the answer isn't in the document.
+</Warning>
+
+## Use Cases
+
+### Example Queries
+
+<CodeGroup>
+```bash Specific Information
+curl -X POST https://api.nimbusdrive.com/documents/doc_12345 \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What is the total revenue mentioned in Q4?"}'
+```
+
+```bash Summarization
+curl -X POST https://api.nimbusdrive.com/documents/doc_12345 \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Summarize the main conclusions of this research"}'
+```
+
+```bash Comparison
+curl -X POST https://api.nimbusdrive.com/documents/doc_12345 \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Compare the 2023 and 2024 performance metrics"}'
+```
+</CodeGroup>
+
+## Performance Optimization
+
+### Best Practices
+
+1. **Specific Questions**: More specific queries return better results
+2. **Document Context**: Questions should relate to document content
+3. **Chunk Retrieval**: System retrieves top 5 most relevant chunks
+4. **Similarity Threshold**: Only chunks with >60% similarity are used
+5. **Response Time**: Typical query takes 1-3 seconds
+
+## Limitations
+
+<Warning>
+  - Answers are limited to information in the document
+  - Maximum 5 chunks used for context (to prevent token limits)
+  - Best results with well-structured, text-based documents
+  - PDF tables and images are not yet fully supported
+</Warning>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Document Upload" icon="cloud-arrow-up" href="/features/document-upload">
+    Learn how to upload documents for AI search
+  </Card>
+  <Card title="Authentication" icon="lock" href="/features/authentication">
+    Secure your API requests with proper authentication
+  </Card>
+</CardGroup>

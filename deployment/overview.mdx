@@ -1,0 +1,200 @@
+---
+title: 'Deployment Overview'
+description: 'Learn how to deploy NimbusDrive to production with AWS infrastructure'
+---
+
+NimbusDrive is a cloud-native application designed to run on AWS infrastructure with support for local development using LocalStack. This guide covers the deployment architecture and prerequisites.
+
+## Architecture Overview
+
+NimbusDrive consists of several microservices deployed on AWS:
+
+- **Document Service** (Go) - Handles file uploads and management
+- **RAG Service** (Python) - Provides AI-powered document querying and vectorization
+- **Nimbus UI** (React/TypeScript) - Frontend application
+- **API Gateway** - Centralized API management with Supabase authentication
+
+## Infrastructure Components
+
+<CardGroup cols={2}>
+  <Card title="Storage" icon="database">
+    - S3 buckets for files and thumbnails
+    - MongoDB Atlas for document metadata and vector embeddings
+  </Card>
+  <Card title="Compute" icon="server">
+    - AWS Lambda functions for serverless processing
+    - Container-based services for microservices
+  </Card>
+  <Card title="API Management" icon="network-wired">
+    - API Gateway REST API
+    - Lambda authorizer with Supabase JWT validation
+  </Card>
+  <Card title="Security" icon="shield">
+    - AWS Secrets Manager for credentials
+    - IAM roles and policies
+    - Supabase authentication
+  </Card>
+</CardGroup>
+
+## Prerequisites
+
+<Steps>
+  <Step title="AWS Account">
+    You need an AWS account with appropriate permissions to create:
+    - S3 buckets
+    - Lambda functions
+    - API Gateway resources
+    - IAM roles and policies
+    - Secrets Manager secrets
+  </Step>
+  
+  <Step title="Terraform">
+    Install Terraform 1.14.0:
+    ```bash
+    # Download and install Terraform 1.14.0
+    wget https://releases.hashicorp.com/terraform/1.14.0/terraform_1.14.0_linux_amd64.zip
+    unzip terraform_1.14.0_linux_amd64.zip
+    sudo mv terraform /usr/local/bin/
+    ```
+  </Step>
+  
+  <Step title="MongoDB Atlas">
+    Set up a MongoDB Atlas cluster:
+    - Create a free or paid cluster
+    - Configure network access
+    - Create a database user
+    - Obtain your connection string
+  </Step>
+  
+  <Step title="Supabase Account">
+    Create a Supabase project and obtain:
+    - Supabase URL
+    - Supabase Anon Key
+    - Supabase JWT Secret
+  </Step>
+  
+  <Step title="Google AI API Key">
+    Get a Google AI API key for embeddings:
+    - Visit [Google AI Studio](https://aistudio.google.com/)
+    - Create an API key for Gemini embeddings
+  </Step>
+</Steps>
+
+## AWS Resources
+
+The Terraform configuration provisions the following resources:
+
+### S3 Buckets
+
+<Accordion title="nimbus-drive">
+  Main storage bucket for user files with:
+  - Versioning enabled
+  - Object ownership controls
+  - ObjectWriter ownership model
+</Accordion>
+
+<Accordion title="nimbus-thumbnails-drive">
+  Storage bucket for file thumbnails with:
+  - Versioning enabled
+  - Object ownership controls
+  - Optimized for small image files
+</Accordion>
+
+### Lambda Functions
+
+<Accordion title="Authorizer Lambda">
+  Python 3.13 runtime function that:
+  - Validates Supabase JWT tokens
+  - Integrates with API Gateway
+  - Reads secrets from AWS Secrets Manager
+  - Returns IAM policy for authorization
+</Accordion>
+
+### API Gateway
+
+<Accordion title="NimbusApiGateway">
+  REST API with:
+  - Custom Lambda authorizer
+  - Token-based authentication
+  - Authorization header validation
+  - 120-second TTL for authorization results
+</Accordion>
+
+## Development Environment
+
+NimbusDrive uses DevContainers for consistent development environments:
+
+<CodeGroup>
+```json Infrastructure (Terraform)
+{
+  "name": "Nimbus IaC",
+  "features": {
+    "terraform": "1.x",
+    "python": "1.x",
+    "aws-cli": "1.x"
+  },
+  "hostRequirements": {
+    "cpus": 3,
+    "memory": "6gb",
+    "storage": "4gb"
+  }
+}
+```
+
+```json Document Service (Go)
+{
+  "name": "Nimbus Document Service",
+  "image": "mcr.microsoft.com/devcontainers/go:dev-1.25-trixie",
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "4gb"
+  },
+  "forwardPorts": [8000]
+}
+```
+
+```json UI Service (TypeScript)
+{
+  "name": "Nimbus UI",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:dev-24-bookworm",
+  "features": {
+    "pnpm": "2.x",
+    "terraform": "1.x",
+    "localstack": "1.x"
+  },
+  "forwardPorts": [5173]
+}
+```
+</CodeGroup>
+
+## Local Development with LocalStack
+
+For local testing, NimbusDrive uses LocalStack to emulate AWS services:
+
+```yaml docker-compose.yml
+services:
+  localstack:
+    image: localstack/localstack:4.10.0
+    ports:
+      - "127.0.0.1:4566:4566"
+      - "127.0.0.1:4510-4559:4510-4559"
+    environment:
+      - DEBUG=${DEBUG:-0}
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
+```
+
+<Warning>
+  LocalStack is for development only. Production deployments must use real AWS services.
+</Warning>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Infrastructure Setup" icon="cloud" href="/deployment/infrastructure">
+    Configure Terraform and deploy AWS resources
+  </Card>
+  <Card title="Configuration" icon="gear" href="/deployment/configuration">
+    Set up environment variables and secrets
+  </Card>
+</CardGroup>

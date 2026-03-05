@@ -1,0 +1,489 @@
+---
+title: RAG Service
+description: Python/FastAPI services for document vectorization and AI-powered querying with LangChain and MongoDB Atlas
+---
+
+The RAG (Retrieval-Augmented Generation) Service consists of two Python microservices that enable AI-powered document analysis. It uses LangChain for orchestration, Google's Gemini for embeddings and chat, and MongoDB Atlas for vector storage.
+
+## Architecture
+
+The RAG service is split into two independent services:
+
+```
+rag-service/
+├── rag.query/          # FastAPI service for answering questions
+│   └── src/
+│       ├── main.py     # API endpoints
+│       ├── vector.py   # Vector DB connection
+│       ├── config.py   # Configuration
+│       └── schema.py   # Pydantic models
+└── rag.vectorize/      # Lambda function for document processing
+    └── handler.py      # S3 event handler
+```
+
+## Query Service
+
+The query service is a FastAPI application that answers questions about uploaded documents using RAG.
+
+### Main Application
+
+```python main.py
+from typing import Annotated
+
+from fastapi import Body, Depends, FastAPI, Path
+from langchain_mongodb import MongoDBAtlasVectorSearch
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_google_genai.chat_models import ChatGoogleGenerativeAI
+from .schema import QueryDocument
+from .vector import get_vector_db
+
+app = FastAPI()
+
+@app.get("/healthy")
+def healthy():
+    return {"message": "Service running..."}
+
+@app.post("/documents/{doc_id}")
+async def analyze_document(
+    doc_id: Annotated[Path, str],
+    query: Annotated[QueryDocument, Body],
+    db: Annotated[MongoDBAtlasVectorSearch, Depends(get_vector_db)]
+):
+    chat = ChatGoogleGenerativeAI()
+
+    # Configure retriever with similarity search
+    retriever = db.as_retriever(
+        search_type="similarity_score_threshold",
+        search_kwargs={"k": 5, "score_threshold": 0.6},
+        filter={"doc_id": doc_id}
+    )
+    relevant_docs = retriever.invoke(query.question)
+
+    # Create prompt template
+    prompt = """
+    Use the following context to answer the question:
+
+    {context}
+
+    Question: {question}
+    Answer the question as accurately as possible. If the answer is not contained
+    within the context, respond with "I don't know."
+    Provide a concise and clear answer.
+    Add the page number at the end of the answer in this format (page number: X).
+    """
+
+    chat_prompt_template = ChatPromptTemplate.from_template(prompt)
+    context = "\n\n".join([doc.page_content for doc in relevant_docs])
+
+    response = chat.invoke(
+        chat_prompt_template.format_messages(
+            context=context,
+            question=query.question
+        )
+    )
+
+    return {"answer": response.content}
+```
+
+### API Endpoints
+
+<CodeGroup>
+
+```bash Health Check
+GET /healthy
+
+Response:
+{
+  "message": "Service running..."
+}
+```
+
+```bash Query Document
+POST /documents/{doc_id}
+Content-Type: application/json
+
+{
+  "question": "What is the main topic of this document?",
+  "session": "session-123"
+}
+
+Response:
+{
+  "answer": "The main topic is cloud storage architecture... (page number: 5)"
+}
+```
+
+</CodeGroup>
+
+### Request Schema
+
+```python schema.py
+from pydantic import BaseModel
+
+class QueryDocument(BaseModel):
+    question: str
+    session: str
+```
+
+### Vector Database Connection
+
+The service uses a context manager for MongoDB Atlas vector search connections:
+
+```python vector.py
+from contextlib import contextmanager
+from typing import Generator
+
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_mongodb import MongoDBAtlasVectorSearch
+from pymongo import MongoClient
+
+from .config import settings
+
+@contextmanager
+def get_vector_db() -> Generator[MongoDBAtlasVectorSearch, None, None]:
+    client = MongoClient(settings.mongo_uri)
+    db = client[settings.mongo_db]
+    collection = db[settings.mongo_collection]
+
+    embedding = GoogleGenerativeAIEmbeddings(
+        model="models/gemini-embedding-001"
+    )
+
+    vector_store = MongoDBAtlasVectorSearch(
+        collection=collection,
+        embedding=embedding,
+        index_name=settings.mongo_vector_index,
+        relevance_score_fn="cosine",
+    )
+
+    try:
+        yield vector_store
+    finally:
+        vector_store.close()
+```
+
+### Configuration
+
+```python config.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty="ignore"
+    )
+
+    mongo_uri: str
+    mongo_db: str
+    mongo_collection: str
+    mongo_vector_index: str
+    google_api_key: str
+
+settings = Settings()
+```
+
+#### Environment Variables
+
+| Variable | Description | Example |
+|----------|-------------|----------|
+| `MONGO_URI` | MongoDB Atlas connection string | `mongodb+srv://user:pass@cluster.mongodb.net` |
+| `MONGO_DB` | Database name | `nimbus` |
+| `MONGO_COLLECTION` | Collection name | `documents` |
+| `MONGO_VECTOR_INDEX` | Vector search index name | `vector_index` |
+| `GOOGLE_API_KEY` | Google AI API key | `AIza...` |
+
+## Vectorize Service
+
+The vectorize service is an AWS Lambda function that processes documents uploaded to S3, splits them into chunks, generates embeddings, and stores them in MongoDB Atlas.
+
+### Lambda Handler
+
+```python handler.py
+import os
+from typing import Any, Generator
+
+from langchain_community.document_loaders.s3_file import S3FileLoader
+from langchain_community.document_loaders.unstructured import UnstructuredBaseLoader
+from langchain_core.documents import Document
+from langchain_google_genai.embeddings import GoogleGenerativeAIEmbeddings
+from langchain_mongodb import MongoDBAtlasVectorSearch
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pymongo import MongoClient
+
+# Initialize embeddings
+embeddings = GoogleGenerativeAIEmbeddings(
+    model="models/gemini-embedding-001"
+)
+
+# Connect to MongoDB
+client = MongoClient(os.getenv("MONGODB_URI"))
+db = client[os.getenv("MONGODB_DB")]
+collection = db[os.getenv("MONGODB_COLLECTION")]
+atlas_vector_search_index = os.getenv("MONGODB_VECTOR_INDEX")
+
+# Initialize vector store
+vector_store = MongoDBAtlasVectorSearch(
+    collection=collection,
+    embedding=embeddings,
+    index_name=atlas_vector_search_index,
+    relevance_score_fn="cosine",
+)
+vector_store.create_vector_search_index(dimensions=3072)
+
+def handler(event, context):
+    # Load document from S3
+    s3loader = S3FileLoader(
+        bucket="",
+        key="",
+        region_name="",
+        endpoint_url=""
+    )
+
+    doc_loaded = load_doc(s3loader, {})
+
+    # Split documents into chunks
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=520,
+        chunk_overlap=100
+    )
+    docs = splitter.split_documents(doc_loaded)
+
+    # Store in vector database
+    vector_store.add_documents(docs)
+
+    return {"status": 200, "body": ""}
+
+def load_doc(
+    loader: UnstructuredBaseLoader,
+    extra_metadata: dict[str, Any] | None = None
+) -> Generator[Document, tuple[UnstructuredBaseLoader, dict], None]:
+    if extra_metadata is None:
+        yield from loader.lazy_load()
+
+    for page in loader.lazy_load():
+        page.metadata.update(**extra_metadata)
+        yield page
+```
+
+### Document Processing Pipeline
+
+<Tabs>
+  <Tab title="1. Load from S3">
+    The Lambda function is triggered by S3 events when a file is uploaded:
+
+    ```python
+    s3loader = S3FileLoader(
+        bucket=event['Records'][0]['s3']['bucket']['name'],
+        key=event['Records'][0]['s3']['object']['key'],
+        region_name=os.getenv('AWS_REGION')
+    )
+    ```
+  </Tab>
+  <Tab title="2. Split into Chunks">
+    Documents are split into overlapping chunks for better context:
+
+    ```python
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=520,      # ~130 tokens per chunk
+        chunk_overlap=100    # Overlap for context continuity
+    )
+    docs = splitter.split_documents(doc_loaded)
+    ```
+  </Tab>
+  <Tab title="3. Generate Embeddings">
+    Each chunk is converted to a 3072-dimensional vector using Gemini:
+
+    ```python
+    embeddings = GoogleGenerativeAIEmbeddings(
+        model="models/gemini-embedding-001"  # 3072 dimensions
+    )
+    ```
+  </Tab>
+  <Tab title="4. Store in MongoDB">
+    Vectors are stored in MongoDB Atlas with metadata:
+
+    ```python
+    vector_store.add_documents(docs)
+    # Stores: {embedding: [3072 floats], text: str, metadata: dict}
+    ```
+  </Tab>
+</Tabs>
+
+### Vector Search Index
+
+The MongoDB Atlas vector search index is created with 3072 dimensions to match Gemini embeddings:
+
+```python
+vector_store.create_vector_search_index(dimensions=3072)
+```
+
+<Note>
+The vector index uses cosine similarity for relevance scoring, which is ideal for semantic search.
+</Note>
+
+## RAG Flow
+
+The complete RAG workflow:
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant API
+    participant Query Service
+    participant MongoDB
+    participant Gemini
+
+    User->>API: Upload document
+    API->>S3: Store file
+    S3->>Vectorize Lambda: Trigger event
+    Vectorize Lambda->>Gemini: Generate embeddings
+    Vectorize Lambda->>MongoDB: Store vectors
+
+    User->>Query Service: Ask question
+    Query Service->>Gemini: Generate query embedding
+    Query Service->>MongoDB: Vector similarity search
+    MongoDB->>Query Service: Return relevant chunks
+    Query Service->>Gemini: Generate answer with context
+    Query Service->>User: Return answer
+```
+
+## Dependencies
+
+### Query Service (`pyproject.toml`)
+
+```toml
+[project]
+name = "rag-service"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi[all]>=0.120.0",
+    "langchain>=1.0.2",
+    "langchain-community>=0.4",
+    "langchain-google-genai>=3.0.0",
+    "langchain-mongodb>=0.7.1",
+]
+```
+
+### Vectorize Service (`pyproject.toml`)
+
+```toml
+[project]
+name = "rag-vectorize"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "langchain>=1.0.3",
+    "langchain-community>=0.4.1",
+    "langchain-google-genai>=3.0.0",
+    "langchain-mongodb>=0.7.1",
+]
+```
+
+## Retrieval Configuration
+
+The query service uses similarity score threshold retrieval:
+
+```python
+retriever = db.as_retriever(
+    search_type="similarity_score_threshold",
+    search_kwargs={
+        "k": 5,                    # Return top 5 chunks
+        "score_threshold": 0.6     # Minimum similarity score
+    },
+    filter={"doc_id": doc_id}      # Filter by document ID
+)
+```
+
+### Retrieval Parameters
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `k` | 5 | Number of relevant chunks to retrieve |
+| `score_threshold` | 0.6 | Minimum cosine similarity (0-1) |
+| `search_type` | `similarity_score_threshold` | Filter by minimum score |
+
+## Prompt Engineering
+
+The service uses a carefully crafted prompt template:
+
+```python
+prompt = """
+Use the following context to answer the question:
+
+{context}
+
+Question: {question}
+Answer the question as accurately as possible. If the answer is not contained
+within the context, respond with "I don't know."
+Provide a concise and clear answer.
+Add the page number at the end of the answer in this format (page number: X).
+"""
+```
+
+This prompt:
+- Provides retrieved context to the LLM
+- Instructs to stay within context boundaries
+- Requests concise answers
+- Requires page number citations
+
+## MongoDB Atlas Setup
+
+To use the RAG service, you need to create a vector search index in MongoDB Atlas:
+
+```json
+{
+  "mappings": {
+    "dynamic": true,
+    "fields": {
+      "embedding": {
+        "type": "knnVector",
+        "dimensions": 3072,
+        "similarity": "cosine"
+      }
+    }
+  }
+}
+```
+
+## Performance Considerations
+
+- **Chunk Size**: 520 characters balances context and precision
+- **Chunk Overlap**: 100 characters prevents context loss at boundaries
+- **Top K**: Retrieves 5 chunks to provide sufficient context
+- **Score Threshold**: 0.6 filters out low-relevance results
+- **Connection Pooling**: Context manager ensures proper connection cleanup
+
+## Service Communication
+
+The services communicate through MongoDB Atlas:
+
+1. **Vectorize Service** writes embeddings to MongoDB
+2. **Query Service** reads embeddings from MongoDB
+3. Both services use the same embedding model for consistency
+4. Document metadata includes `doc_id` for filtering
+
+## Deployment
+
+<CodeGroup>
+
+```bash Query Service
+# Install dependencies
+uv pip install -e .
+
+# Run with uvicorn
+uvicorn src.main:app --host 0.0.0.0 --port 8000
+```
+
+```bash Vectorize Service
+# Package for Lambda
+zip -r function.zip handler.py
+
+# Deploy with AWS CLI
+aws lambda update-function-code \
+  --function-name nimbus-vectorize \
+  --zip-file fileb://function.zip
+```
+
+</CodeGroup>

@@ -1,97 +1,140 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "NimbusDrive Documentation"
+description: "AI-powered cloud storage with intelligent document search"
+mode: "custom"
 ---
 
-## Setting up
+<div className="relative bg-gradient-to-br from-[#4F46E5] via-[#3730A3] to-[#1e1b4b] dark:from-[#1e1b4b] dark:via-[#3730A3] dark:to-[#4F46E5] text-white overflow-hidden">
+  <div className="absolute inset-0 bg-black/20"></div>
+  <div className="relative max-w-7xl mx-auto px-6 py-20 lg:py-28">
+    <div className="max-w-4xl mx-auto text-center">
+      <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold mb-6">
+        Welcome to NimbusDrive
+      </h1>
+      <p className="text-lg sm:text-xl lg:text-2xl text-white/90 max-w-3xl mx-auto mb-10">
+        AI-powered cloud storage platform with intelligent document search and retrieval using vector embeddings. Upload your documents and ask questions using natural language.
+      </p>
+      <div className="flex flex-wrap gap-4 justify-center">
+        <a 
+          href="/quickstart" 
+          className="inline-flex items-center px-6 py-3 bg-white text-[#4F46E5] font-semibold rounded-lg hover:bg-gray-100 transition-colors no-underline"
+        >
+          Get Started
+        </a>
+        <a 
+          href="/architecture" 
+          className="inline-flex items-center px-6 py-3 border-2 border-white/30 bg-white/10 text-white font-semibold rounded-lg hover:bg-white/20 transition-colors no-underline"
+        >
+          View Architecture
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
 
-Get your documentation site up and running in minutes.
+<div className="mt-16 mb-16 max-w-5xl mx-auto px-6">
+  <div className="text-center mb-12">
+    <h2 className="text-3xl font-bold text-gray-900 dark:text-white mb-4">Quick Start</h2>
+    <p className="text-lg text-gray-600 dark:text-gray-400">Get up and running with NimbusDrive in minutes</p>
+  </div>
 
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
+  <Steps>
+    <Step title="Set up authentication">
+      Configure your Supabase credentials and JWT secrets for authentication.
+      
+      ```bash
+      export SUPABASE_URL="your-project-url"
+      export SUPABASE_ANON_KEY="your-anon-key"
+      export SUPABASE_JWT_SECRET="your-jwt-secret"
+      ```
+    </Step>
+    
+    <Step title="Deploy infrastructure">
+      Use Terraform to deploy the AWS infrastructure including S3 buckets, Lambda functions, and API Gateway.
+      
+      ```bash
+      cd iac
+      terraform init
+      terraform apply
+      ```
+    </Step>
+    
+    <Step title="Upload your first document">
+      Use the Document Upload API to store files in S3.
+      
+      ```bash
+      curl -X POST "https://api.nimbusdrive.com/drive/v1/upload/files" \
+        -H "Authorization: Bearer YOUR_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"fileName": "document.pdf", "content": "base64_encoded_content"}'
+      ```
+    </Step>
+    
+    <Step title="Query with AI">
+      Ask questions about your documents using natural language.
+      
+      ```bash
+      curl -X POST "https://api.nimbusdrive.com/documents/doc_123" \
+        -H "Authorization: Bearer YOUR_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"question": "What are the key points in this document?"}'
+      ```
+    </Step>
+  </Steps>
+</div>
 
-## Make it yours
+<div className="mt-16 mb-16 max-w-5xl mx-auto px-6">
+  <div className="text-center mb-12">
+    <h2 className="text-3xl font-bold text-gray-900 dark:text-white mb-4">Core Features</h2>
+    <p className="text-lg text-gray-600 dark:text-gray-400">Powerful capabilities built for modern document management</p>
+  </div>
 
-Design a docs site that looks great and empowers your users.
+  <CardGroup cols={2}>
+    <Card title="Document Upload" icon="cloud-arrow-up" href="/features/document-upload">
+      Upload files of any size with multipart upload support and S3 storage integration.
+    </Card>
+    <Card title="AI Search" icon="brain" href="/features/ai-search">
+      Query your documents using natural language powered by Google Gemini and vector embeddings.
+    </Card>
+    <Card title="Authentication" icon="shield-halved" href="/features/authentication">
+      Secure access with Supabase authentication and JWT token validation.
+    </Card>
+    <Card title="Microservices" icon="server" href="/architecture">
+      Scalable architecture with Go document service, Python RAG service, and API Gateway.
+    </Card>
+  </CardGroup>
+</div>
 
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
-  </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
-  </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
-  </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
-  </Card>
-</Columns>
+<div className="mt-16 mb-16 max-w-5xl mx-auto px-6">
+  <div className="text-center mb-12">
+    <h2 className="text-3xl font-bold text-gray-900 dark:text-white mb-4">Explore the Platform</h2>
+    <p className="text-lg text-gray-600 dark:text-gray-400">Dive deeper into NimbusDrive's capabilities</p>
+  </div>
 
-## Create beautiful pages
+  <CardGroup cols={3}>
+    <Card title="Services" icon="cubes" href="/services/document-service">
+      Learn about the microservices architecture
+    </Card>
+    <Card title="Deployment" icon="rocket" href="/deployment/overview">
+      Deploy NimbusDrive to production
+    </Card>
+    <Card title="API Reference" icon="code" href="/api/upload/single-file">
+      Complete API documentation
+    </Card>
+  </CardGroup>
+</div>
 
-Everything you need to create world-class documentation.
-
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
-
-## Need inspiration?
-
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<div className="mt-16 mb-16 max-w-5xl mx-auto px-6">
+  <div className="rounded-2xl bg-gradient-to-r from-[#4F46E5] to-[#818CF8] dark:from-[#3730A3] dark:to-[#4F46E5] p-8 lg:p-12 text-center text-white">
+    <h2 className="text-3xl font-bold mb-4">Ready to get started?</h2>
+    <p className="text-lg text-white/90 mb-8 max-w-2xl mx-auto">
+      Follow our quickstart guide to deploy NimbusDrive and start uploading documents in minutes.
+    </p>
+    <a 
+      href="/quickstart" 
+      className="inline-flex items-center px-6 py-3 bg-white text-[#4F46E5] font-semibold rounded-lg hover:bg-gray-100 transition-colors no-underline"
+    >
+      View Quickstart Guide
+    </a>
+  </div>
+</div>

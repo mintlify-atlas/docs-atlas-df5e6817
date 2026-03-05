@@ -1,0 +1,350 @@
+---
+title: 'Document Upload'
+description: 'Upload files to NimbusDrive using single file or multipart upload with S3 integration'
+icon: 'cloud-arrow-up'
+---
+
+## Overview
+
+NimbusDrive provides robust file upload capabilities with support for both single file uploads and multipart uploads for larger files. All files are stored securely in AWS S3 with a **10MB size limit** per upload.
+
+## Upload Methods
+
+<Tabs>
+  <Tab title="Single File Upload">
+    
+### Single File Upload
+
+For files up to 10MB, use the single file upload endpoint for a simple, one-step upload process.
+
+#### Endpoint
+
+```
+POST /drive/v1/upload/files
+```
+
+#### Request Parameters
+
+<ParamField body="filename" type="string" required>
+  The name of the file to upload
+</ParamField>
+
+<ParamField body="content" type="byte[]" required>
+  Base64-encoded file content (max 10MB)
+</ParamField>
+
+#### Example Request
+
+```bash
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -F "filename=document.pdf" \
+  -F "content=@/path/to/document.pdf"
+```
+
+#### Example Response
+
+```json
+{
+  "message": "File uploaded successfully"
+}
+```
+
+<Note>
+  Single file uploads are processed synchronously and are best for smaller files under 10MB.
+</Note>
+
+#### Implementation
+
+The upload handler validates file size and uploads to S3:
+
+```go upload_handler.go
+func (h *UploadHandler) UploadFileHandler(c *fiber.Ctx) error {
+    uploadRequest := new(req.UploadRequest)
+    if err := c.BodyParser(uploadRequest); err != nil {
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+            "error":  "Failed to parse upload request",
+            "detail": err.Error(),
+        })
+    }
+
+    if len(uploadRequest.Content) > 10*1024*1024 { // 10 MB limit
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+            "error": "File exceeds the maximum allowed size of 10MB",
+        })
+    }
+
+    objectKey := fmt.Sprintf("%s/%s", basePath, uploadRequest.FileName)
+    _, err := h.s3Client.UploadFile(c.Context(), objectKey, &uploadRequest.Content)
+    if err != nil {
+        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+            "error":  "Failed to upload file",
+            "detail": err.Error(),
+        })
+    }
+
+    return c.JSON(fiber.Map{
+        "message": "File uploaded successfully",
+    })
+}
+```
+
+  </Tab>
+  <Tab title="Multipart Upload">
+    
+### Multipart Upload
+
+For larger files or unreliable network connections, use the multipart upload flow which breaks files into chunks.
+
+#### Step 1: Start Multipart Upload
+
+```
+POST /drive/v1/upload/files/start
+```
+
+<ParamField body="filename" type="string" required>
+  The name of the file to upload
+</ParamField>
+
+**Example Request:**
+
+```bash
+curl -X POST https://api.nimbusdrive.com/drive/v1/upload/files/start \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "filename": "large-document.pdf"
+  }'
+```
+
+**Example Response:**
+
+```json
+{
+  "upload_id": "abc123xyz789",
+  "filename": "large-document.pdf",
+  "status": "started"
+}
+```
+
+#### Step 2: Upload Chunks
+
+```
+PUT /drive/v1/upload/files/multipart
+```
+
+<ParamField body="filename" type="string" required>
+  The name of the file being uploaded
+</ParamField>
+
+<ParamField body="upload_id" type="string" required>
+  Upload ID from the start request
+</ParamField>
+
+<ParamField body="chunk_number" type="int32" required>
+  Sequential chunk number (starting from 1)
+</ParamField>
+
+<ParamField body="chunk_data" type="byte[]" required>
+  Chunk content (max 10MB per chunk)
+</ParamField>
+
+<ParamField body="total_chunks" type="int" required>
+  Total number of chunks for this file
+</ParamField>
+
+<Warning>
+  Each chunk must not exceed 10MB. The chunk size limit is enforced server-side.
+</Warning>
+
+**Example Request:**
+
+```bash
+curl -X PUT https://api.nimbusdrive.com/drive/v1/upload/files/multipart \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -F "filename=large-document.pdf" \
+  -F "upload_id=abc123xyz789" \
+  -F "chunk_number=1" \
+  -F "chunk_data=@chunk1.bin" \
+  -F "total_chunks=5"
+```
+
+**Example Response:**
+
+```json
+{
+  "message": "Chunk uploaded successfully"
+}
+```
+
+#### Step 3: Complete Upload
+
+```
+PUT /drive/v1/upload/files/completed
+```
+
+<ParamField body="filename" type="string" required>
+  The name of the file being uploaded
+</ParamField>
+
+<ParamField body="upload_id" type="string" required>
+  Upload ID from the start request
+</ParamField>
+
+<ParamField body="parts" type="array" required>
+  Array of completed parts with ETags and part numbers
+</ParamField>
+
+**Example Request:**
+
+```bash
+curl -X PUT https://api.nimbusdrive.com/drive/v1/upload/files/completed \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "filename": "large-document.pdf",
+    "upload_id": "abc123xyz789",
+    "parts": [
+      {"etag": "etag1", "part_number": 1},
+      {"etag": "etag2", "part_number": 2}
+    ]
+  }'
+```
+
+**Example Response:**
+
+```json
+{
+  "message": "Upload completed successfully"
+}
+```
+
+#### Implementation
+
+The chunk upload handler validates size limits:
+
+```go upload_handler.go
+func (h *UploadHandler) UploadChunkHandler(c *fiber.Ctx) error {
+    uploadChunkRequest := new(req.UploadChunkRequest)
+    if err := c.BodyParser(uploadChunkRequest); err != nil {
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+            "error":  "Failed to parse upload chunk request",
+            "detail": err.Error(),
+        })
+    }
+
+    if len(uploadChunkRequest.ChunkContent) > 10*1024*1024 { // 10 MB limit
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+            "error": "ChunkContent exceeds the maximum allowed size of 10MB",
+        })
+    }
+
+    objectKey := fmt.Sprintf("%s/%s", basePath, uploadChunkRequest.FileName)
+    _, err := h.s3Client.UploadPart(c.Context(), objectKey, 
+        uploadChunkRequest.UploadID, 
+        uploadChunkRequest.ChunkNumber, 
+        uploadChunkRequest.ChunkContent)
+    
+    if err != nil {
+        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+            "error":  "Failed to upload part",
+            "detail": err.Error(),
+        })
+    }
+
+    return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+        "message": "Chunk uploaded successfully",
+    })
+}
+```
+
+  </Tab>
+</Tabs>
+
+## S3 Integration
+
+All uploaded files are stored in AWS S3 with the following structure:
+
+```
+files/
+  └── {filename}
+```
+
+### Storage Configuration
+
+- **Base Path**: `files/`
+- **Object Key Format**: `files/{filename}`
+- **Storage Class**: Standard S3
+- **Encryption**: Server-side encryption enabled
+
+### S3 Client
+
+The upload service uses the AWS SDK v2 for Go:
+
+```go
+type UploadHandler struct {
+    s3Client aws.S3ClientAPI
+}
+
+func NewUploadHandler(s3Client aws.S3ClientAPI) *UploadHandler {
+    return &UploadHandler{
+        s3Client: s3Client,
+    }
+}
+```
+
+## Size Limits
+
+<Warning>
+  All uploads (both single file and multipart chunks) are limited to **10MB**. Attempts to upload larger files or chunks will be rejected with a 400 Bad Request error.
+</Warning>
+
+### Enforced Limits
+
+- **Single File Upload**: 10MB maximum
+- **Multipart Chunk Size**: 10MB maximum per chunk
+- **Total File Size**: No explicit limit (split into 10MB chunks for multipart)
+
+## Error Handling
+
+### Common Error Responses
+
+<CodeGroup>
+```json File Too Large
+{
+  "error": "File exceeds the maximum allowed size of 10MB"
+}
+```
+
+```json Missing Parameters
+{
+  "error": "FileName and UploadID are required"
+}
+```
+
+```json Upload Failed
+{
+  "error": "Failed to upload file",
+  "detail": "S3 connection error"
+}
+```
+</CodeGroup>
+
+## Best Practices
+
+1. **Use Single Upload for Small Files**: Files under 5MB should use the single file upload endpoint for simplicity
+2. **Multipart for Large Files**: Files over 5MB should use multipart upload for better reliability
+3. **Chunk Size**: Use 5-10MB chunks for optimal performance
+4. **Error Handling**: Implement retry logic for failed chunk uploads
+5. **ETags**: Store ETags returned from chunk uploads for the completion request
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="AI-Powered Search" icon="magnifying-glass" href="/features/ai-search">
+    Search uploaded documents using natural language
+  </Card>
+  <Card title="Authentication" icon="lock" href="/features/authentication">
+    Secure your uploads with Supabase authentication
+  </Card>
+</CardGroup>
